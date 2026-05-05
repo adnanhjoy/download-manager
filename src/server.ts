@@ -24,19 +24,19 @@ const createSuperAdmin = async () => {
   }
 };
 
-const dbConnection = async () => {
+const startServer = async () => {
   try {
     await mongoose.connect(config.database_url as string);
     logger.info("Database is connected");
     await createSuperAdmin();
-    app.listen(config.port, async () => {
-      logger.info(`Local: http://localhost:${config.port}`);
-      logger.info(`Docs:  http://localhost:${config.port}/api/docs`);
-    });
   } catch (error) {
-    logger.error(error);
-    logger.error("Database is not connected");
+    logger.error("Database connection failed, continuing without DB");
   }
+
+  app.listen(config.port, async () => {
+    logger.info(`Local: http://localhost:${config.port}`);
+    logger.info(`Docs:  http://localhost:${config.port}/api/docs`);
+  });
 };
 
-dbConnection();
+startServer();

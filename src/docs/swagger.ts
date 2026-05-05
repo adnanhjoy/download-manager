@@ -1,5 +1,10 @@
 import swaggerJSDoc from "swagger-jsdoc";
+import { fileURLToPath } from "url";
 import path from "path";
+import { downloadSwagger } from "../app/modules/download/download.swagger.js";
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
 
 const swaggerDefinition = {
   openapi: "3.0.0",
@@ -52,6 +57,10 @@ const swaggerDefinition = {
       name: "Blog",
       description: "Blog management endpoints",
     },
+    {
+      name: "Download",
+      description: "Video download endpoints",
+    },
   ],
 };
 
@@ -63,7 +72,12 @@ const options = {
   ],
 };
 
-const swaggerSpec = swaggerJSDoc(options);
+const swaggerSpec = swaggerJSDoc(options) as { paths?: Record<string, unknown> };
+
+// Merge download swagger paths
+if (swaggerSpec.paths) {
+  swaggerSpec.paths = { ...swaggerSpec.paths, ...downloadSwagger };
+}
 
 export default swaggerSpec;
 
