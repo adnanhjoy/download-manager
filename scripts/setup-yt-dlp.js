@@ -15,7 +15,7 @@ async function download(url, dest) {
 
     const request = (urlToFetch) => {
       https.get(urlToFetch, (res) => {
-        if (res.statusCode === 302 || res.statusCode === 301) {F
+        if (res.statusCode === 302 || res.statusCode === 301) {
           file.close();
           request(res.headers.location);
           return;
