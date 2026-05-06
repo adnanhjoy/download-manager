@@ -9,23 +9,32 @@ const BINARY_PATH = path.join(BIN_DIR, "yt-dlp");
 const YT_DLP_URL =
   "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux";
 
+const size = fs.statSync(BINARY_PATH).size;
+console.log("Binary size:", size, "bytes");
+if (size < 1000000) {
+  console.error("Binary too small, re-downloading...");
+  fs.unlinkSync(BINARY_PATH);
+}
+
 async function download(url, dest) {
   return new Promise((resolve, reject) => {
     const file = fs.createWriteStream(dest);
 
     const request = (urlToFetch) => {
-      https.get(urlToFetch, (res) => {
-        if (res.statusCode === 302 || res.statusCode === 301) {
-          file.close();
-          request(res.headers.location);
-          return;
-        }
-        res.pipe(file);
-        file.on("finish", () => file.close(resolve));
-      }).on("error", (err) => {
-        fs.unlinkSync(dest);
-        reject(err);
-      });
+      https
+        .get(urlToFetch, (res) => {
+          if (res.statusCode === 302 || res.statusCode === 301) {
+            file.close();
+            request(res.headers.location);
+            return;
+          }
+          res.pipe(file);
+          file.on("finish", () => file.close(resolve));
+        })
+        .on("error", (err) => {
+          fs.unlinkSync(dest);
+          reject(err);
+        });
     };
 
     request(url);
