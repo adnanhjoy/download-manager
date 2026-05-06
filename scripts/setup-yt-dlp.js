@@ -14,23 +14,18 @@ async function download(url, dest) {
     const file = fs.createWriteStream(dest);
 
     const request = (urlToFetch) => {
-      https
-        .get(urlToFetch, (res) => {
-          // redirect handle
-          if (res.statusCode === 302 || res.statusCode === 301) {
-            file.close();
-            request(res.headers.location);
-            return;
-          }
-          res.pipe(file);
-          file.on("finish", () => {
-            file.close(resolve);
-          });
-        })
-        .on("error", (err) => {
-          fs.unlinkSync(dest);
-          reject(err);
-        });
+      https.get(urlToFetch, (res) => {
+        if (res.statusCode === 302 || res.statusCode === 301) {F
+          file.close();
+          request(res.headers.location);
+          return;
+        }
+        res.pipe(file);
+        file.on("finish", () => file.close(resolve));
+      }).on("error", (err) => {
+        fs.unlinkSync(dest);
+        reject(err);
+      });
     };
 
     request(url);
@@ -43,19 +38,32 @@ async function setup() {
   }
 
   if (existsSync(BINARY_PATH)) {
-    console.log("✅ yt-dlp already exists, skipping download.");
-    return;
+    console.log("yt-dlp already exists, re-applying permissions...");
+  } else {
+    console.log("Downloading yt-dlp for Linux...");
+    await download(YT_DLP_URL, BINARY_PATH);
+    console.log("Download complete.");
   }
 
-  console.log("⬇️ Downloading yt-dlp for Linux...");
-  await download(YT_DLP_URL, BINARY_PATH);
+  // chmod দুইভাবে apply করো — chmodSync + execSync
+  chmodSync(BINARY_PATH, 0o755);
+  execSync(`chmod 755 "${BINARY_PATH}"`);
 
-  // Executable permission দাও
-  chmodSync(BINARY_PATH, "755");
-  console.log("✅ yt-dlp installed successfully at:", BINARY_PATH);
+  // Verify করো
+  const result = execSync(`ls -la "${BINARY_PATH}"`).toString();
+  console.log("Permission check:", result);
+
+  // Test run করো
+  try {
+    const version = execSync(`"${BINARY_PATH}" --version`).toString().trim();
+    console.log("yt-dlp version:", version);
+  } catch (e) {
+    console.error("yt-dlp test failed:", e.message);
+    process.exit(1);
+  }
 }
 
 setup().catch((err) => {
-  console.error("❌ Failed to setup yt-dlp:", err);
+  console.error("Failed to setup yt-dlp:", err);
   process.exit(1);
 });

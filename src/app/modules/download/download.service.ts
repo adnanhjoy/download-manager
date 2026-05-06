@@ -1,4 +1,5 @@
-import { exec, spawn } from "child_process";
+import { existsSync } from "fs";
+import { exec, spawn, execSync } from "child_process";
 import { promisify } from "util";
 import { PassThrough } from "stream";
 import path from "path";
@@ -8,21 +9,36 @@ import httpStatus from "http-status";
 const execPromise = promisify(exec);
 
 // Windows = yt-dlp.exe, Linux/Mac = yt-dlp
+// const getBinaryPath = (): string => {
+//   // const isWindows = process.platform === "win32";
+//   // const binaryName = isWindows ? "yt-dlp.exe" : "yt-dlp";
+//   // return path.resolve(process.cwd(), "bin", binaryName);
+//   const platform = process.platform;
+
+//   let binaryName: string;
+
+//   if (platform === "win32") {
+//     binaryName = "yt-dlp.exe";
+//   } else {
+//     binaryName = "yt-dlp";
+//   }
+
+//   return path.resolve(process.cwd(), "bin", binaryName);
+// };
 const getBinaryPath = (): string => {
-  // const isWindows = process.platform === "win32";
-  // const binaryName = isWindows ? "yt-dlp.exe" : "yt-dlp";
-  // return path.resolve(process.cwd(), "bin", binaryName);
-  const platform = process.platform;
+  const binaryName = process.platform === "win32" ? "yt-dlp.exe" : "yt-dlp";
+  const binaryPath = path.resolve(process.cwd(), "bin", binaryName);
 
-  let binaryName: string;
-
-  if (platform === "win32") {
-    binaryName = "yt-dlp.exe";
-  } else {
-    binaryName = "yt-dlp";
+  // Production-এ runtime-এ permission ensure করো
+  if (process.platform !== "win32" && existsSync(binaryPath)) {
+    try {
+      execSync(`chmod 755 "${binaryPath}"`);
+    } catch {
+      // ignore
+    }
   }
 
-  return path.resolve(process.cwd(), "bin", binaryName);
+  return binaryPath;
 };
 
 export const getVideoInfo = async (url: string): Promise<any> => {
