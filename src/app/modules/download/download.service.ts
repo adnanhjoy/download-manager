@@ -9,8 +9,19 @@ const execPromise = promisify(exec);
 
 // Windows = yt-dlp.exe, Linux/Mac = yt-dlp
 const getBinaryPath = (): string => {
-  const isWindows = process.platform === "win32";
-  const binaryName = isWindows ? "yt-dlp.exe" : "yt-dlp";
+  // const isWindows = process.platform === "win32";
+  // const binaryName = isWindows ? "yt-dlp.exe" : "yt-dlp";
+  // return path.resolve(process.cwd(), "bin", binaryName);
+  const platform = process.platform;
+
+  let binaryName: string;
+
+  if (platform === "win32") {
+    binaryName = "yt-dlp.exe";
+  } else {
+    binaryName = "yt-dlp";
+  }
+
   return path.resolve(process.cwd(), "bin", binaryName);
 };
 
@@ -23,7 +34,7 @@ export const getVideoInfo = async (url: string): Promise<any> => {
       {
         timeout: 30000,
         maxBuffer: 10 * 1024 * 1024,
-      }
+      },
     );
 
     const data = JSON.parse(stdout.trim());
@@ -62,7 +73,7 @@ export const getVideoInfo = async (url: string): Promise<any> => {
     if (error.code === "ENOENT") {
       throw new ApiError(
         httpStatus.INTERNAL_SERVER_ERROR,
-        `yt-dlp binary not found at: ${binary}`
+        `yt-dlp binary not found at: ${binary}`,
       );
     }
 
@@ -71,8 +82,14 @@ export const getVideoInfo = async (url: string): Promise<any> => {
     if (errMsg.includes("Unsupported URL")) {
       throw new ApiError(httpStatus.BAD_REQUEST, "This URL is not supported.");
     }
-    if (errMsg.includes("Video unavailable") || errMsg.includes("Private video")) {
-      throw new ApiError(httpStatus.NOT_FOUND, "Video is unavailable or private.");
+    if (
+      errMsg.includes("Video unavailable") ||
+      errMsg.includes("Private video")
+    ) {
+      throw new ApiError(
+        httpStatus.NOT_FOUND,
+        "Video is unavailable or private.",
+      );
     }
     if (errMsg.includes("Sign in") || errMsg.includes("age")) {
       throw new ApiError(httpStatus.FORBIDDEN, "This video requires login.");
@@ -80,7 +97,7 @@ export const getVideoInfo = async (url: string): Promise<any> => {
 
     throw new ApiError(
       httpStatus.BAD_REQUEST,
-      `Failed to extract video info: ${errMsg}`
+      `Failed to extract video info: ${errMsg}`,
     );
   }
 };
@@ -88,7 +105,7 @@ export const getVideoInfo = async (url: string): Promise<any> => {
 export const streamVideoDownload = async (
   url: string,
   formatId: string = "best",
-  onStream: (stream: PassThrough, filename: string, mimeType: string) => void
+  onStream: (stream: PassThrough, filename: string, mimeType: string) => void,
 ): Promise<void> => {
   const binary = getBinaryPath();
 
@@ -102,7 +119,7 @@ export const streamVideoDownload = async (
   try {
     const { stdout } = await execPromise(
       `"${binary}" --print filename -o "%(title)s.%(ext)s" --no-playlist "${url}"`,
-      { timeout: 10000 }
+      { timeout: 10000 },
     );
     filename = stdout.trim().replace(/[^\w\s.-]/g, "_") || "video.mp4";
   } catch {
@@ -114,9 +131,12 @@ export const streamVideoDownload = async (
   const ytProcess = spawn(binary, [
     "--no-playlist",
     "--no-warnings",
-    "-f", formatArg,
-    "--merge-output-format", "mp4",
-    "-o", "-",
+    "-f",
+    formatArg,
+    "--merge-output-format",
+    "mp4",
+    "-o",
+    "-",
     url,
   ]);
 

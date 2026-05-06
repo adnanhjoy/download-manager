@@ -1,0 +1,9 @@
+services:
+  - type: web
+    name: download-manager
+    env: node
+    buildCommand: npm install && npm run build && npm run setup:yt-dlp
+    startCommand: npm start
+    envVars:
+      - key: NODE_ENV
+        value: production

@@ -7,7 +7,8 @@
     "test": "echo \"Error: no test specified\" && exit 1",
     "build": "tsc",
     "start": "node dist/server.js",
-    "dev": "tsx watch src/server.ts"
+    "dev": "tsx watch src/server.ts",
+    "setup:yt-dlp": "node scripts/setup-yt-dlp.js"
   },
   "dependencies": {
     "bcrypt": "^6.0.0",
