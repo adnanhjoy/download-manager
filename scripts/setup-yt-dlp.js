@@ -1,20 +1,17 @@
 import { execSync } from "child_process";
-import { existsSync, mkdirSync, chmodSync } from "fs";
+import { existsSync, mkdirSync, chmodSync, statSync } from "fs";
 import path from "path";
 import https from "https";
 import fs from "fs";
+import { fileURLToPath } from "url";
 
-const BIN_DIR = path.resolve(process.cwd(), "bin");
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const BIN_DIR = path.resolve(__dirname, "../bin");
 const BINARY_PATH = path.join(BIN_DIR, "yt-dlp");
 const YT_DLP_URL =
   "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux";
-
-const size = fs.statSync(BINARY_PATH).size;
-console.log("Binary size:", size, "bytes");
-if (size < 1000000) {
-  console.error("Binary too small, re-downloading...");
-  fs.unlinkSync(BINARY_PATH);
-}
 
 async function download(url, dest) {
   return new Promise((resolve, reject) => {
@@ -32,7 +29,7 @@ async function download(url, dest) {
           file.on("finish", () => file.close(resolve));
         })
         .on("error", (err) => {
-          fs.unlinkSync(dest);
+          if (existsSync(dest)) fs.unlinkSync(dest);
           reject(err);
         });
     };
@@ -42,34 +39,46 @@ async function download(url, dest) {
 }
 
 async function setup() {
+  // bin directory বানাও
   if (!existsSync(BIN_DIR)) {
     mkdirSync(BIN_DIR, { recursive: true });
+    console.log("Created bin directory:", BIN_DIR);
   }
 
+  // আগে থাকলে size check করো, corrupt হলে re-download
   if (existsSync(BINARY_PATH)) {
-    console.log("yt-dlp already exists, re-applying permissions...");
-  } else {
-    console.log("Downloading yt-dlp for Linux...");
-    await download(YT_DLP_URL, BINARY_PATH);
-    console.log("Download complete.");
+    const size = statSync(BINARY_PATH).size;
+    console.log("Existing binary size:", size, "bytes");
+
+    if (size < 1000000) {
+      console.log("Binary too small (corrupt), re-downloading...");
+      fs.unlinkSync(BINARY_PATH);
+    } else {
+      console.log("Binary already exists and looks good.");
+      // permission re-apply করো
+      chmodSync(BINARY_PATH, 0o755);
+      execSync(`chmod 755 "${BINARY_PATH}"`);
+      const version = execSync(`"${BINARY_PATH}" --version`).toString().trim();
+      console.log("yt-dlp version:", version);
+      return;
+    }
   }
 
-  // chmod দুইভাবে apply করো — chmodSync + execSync
+  // Download করো
+  console.log("Downloading yt-dlp from:", YT_DLP_URL);
+  await download(YT_DLP_URL, BINARY_PATH);
+  console.log("Download complete.");
+
+  // Permission দাও
   chmodSync(BINARY_PATH, 0o755);
   execSync(`chmod 755 "${BINARY_PATH}"`);
 
-  // Verify করো
+  // Verify
   const result = execSync(`ls -la "${BINARY_PATH}"`).toString();
   console.log("Permission check:", result);
 
-  // Test run করো
-  try {
-    const version = execSync(`"${BINARY_PATH}" --version`).toString().trim();
-    console.log("yt-dlp version:", version);
-  } catch (e) {
-    console.error("yt-dlp test failed:", e.message);
-    process.exit(1);
-  }
+  const version = execSync(`"${BINARY_PATH}" --version`).toString().trim();
+  console.log("yt-dlp version:", version);
 }
 
 setup().catch((err) => {
