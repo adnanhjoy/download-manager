@@ -3,8 +3,6 @@ import { fileURLToPath } from "url";
 import path from "path";
 import { downloadSwagger } from "../app/modules/download/download.swagger.js";
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
 
 const swaggerDefinition = {
   openapi: "3.0.0",
