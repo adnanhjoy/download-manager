@@ -4,66 +4,81 @@ import { sendResponse } from "../../../utils/sendResponse.js";
 import httpStatus from "http-status";
 import { getVideoInfo, streamVideoDownload } from "./download.service.js";
 
-const getVideoInfoController = catchAsync(async (req: Request, res: Response) => {
-  const { url } = req.query;
+const getVideoInfoController = catchAsync(
+  async (req: Request, res: Response) => {
+    const { url } = req.query;
 
-  if (!url || typeof url !== "string") {
-    return sendResponse(res, {
-      success: false,
-      statusCode: httpStatus.BAD_REQUEST,
-      message: "URL is required",
-      data: null,
+    if (!url || typeof url !== "string") {
+      return sendResponse(res, {
+        success: false,
+        statusCode: httpStatus.BAD_REQUEST,
+        message: "URL is required",
+        data: null,
+      });
+    }
+
+    const result = await getVideoInfo(url);
+
+    sendResponse(res, {
+      success: true,
+      statusCode: httpStatus.OK,
+      message: "Video info extracted successfully",
+      data: result,
     });
-  }
+  },
+);
 
-  const result = await getVideoInfo(url);
+const downloadVideoController = catchAsync(
+  async (req: Request, res: Response) => {
+    const { url, formatId, audioFormatId } = req.query;
 
-  sendResponse(res, {
-    success: true,
-    statusCode: httpStatus.OK,
-    message: "Video info extracted successfully",
-    data: result,
-  });
-});
+    if (!url || typeof url !== "string") {
+      return sendResponse(res, {
+        success: false,
+        statusCode: httpStatus.BAD_REQUEST,
+        message: "URL is required",
+        data: null,
+      });
+    }
 
-// এই endpoint টাই real download করবে — proxy হিসেবে কাজ করে
-const downloadVideoController = catchAsync(async (req: Request, res: Response) => {
-  const { url, formatId } = req.query;
+    const fmtId = typeof formatId === "string" ? formatId : "best";
+    const audioFmtId =
+      typeof audioFormatId === "string" ? audioFormatId : undefined;
 
-  if (!url || typeof url !== "string") {
-    return sendResponse(res, {
-      success: false,
-      statusCode: httpStatus.BAD_REQUEST,
-      message: "URL is required",
-      data: null,
-    });
-  }
+    await streamVideoDownload(
+      url,
+      fmtId,
+      audioFmtId,
+      (stream, filename, mimeType) => {
+        res.setHeader(
+          "Content-Disposition",
+          `attachment; filename="${encodeURIComponent(filename)}"`,
+        );
+        res.setHeader("Content-Type", mimeType);
+        res.setHeader("Transfer-Encoding", "chunked");
 
-  const fmtId = typeof formatId === "string" ? formatId : "best";
+        stream.pipe(res);
 
-  await streamVideoDownload(url, fmtId, (stream, filename, mimeType) => {
-    // Download headers
-    res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
-    res.setHeader("Content-Type", mimeType);
-    res.setHeader("Transfer-Encoding", "chunked");
+        stream.on("error", (err) => {
+          console.error("[Stream error]:", err.message);
+          if (!res.headersSent) {
+            res.status(500).json({
+              success: false,
+              message: "Download failed. Please try again.",
+            });
+          } else {
+            res.destroy();
+          }
+        });
 
-    stream.pipe(res);
-
-    stream.on("error", (err) => {
-      console.error("Stream error:", err);
-      if (!res.headersSent) {
-        res.status(500).json({ success: false, message: "Download failed" });
-      } else {
-        res.destroy();
-      }
-    });
-
-    req.on("close", () => {
-      // Client disconnect হলে stream বন্ধ করা
-      stream.destroy();
-    });
-  });
-});
+        req.on("close", () => {
+          console.log("[Client disconnected] destroying stream.");
+          stream.destroy();
+        });
+      },
+    );
+  },
+);
 
 const healthCheck = catchAsync(async (_req: Request, res: Response) => {
   sendResponse(res, {

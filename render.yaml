@@ -2,7 +2,7 @@ services:
   - type: web
     name: download-manager
     env: node
-    buildCommand: apt-get install -y ffmpeg && npm install && npm run build && npm run setup:yt-dlp
+    buildCommand: npm install && npm run build && node scripts/setup-yt-dlp.js
     startCommand: npm start
     envVars:
       - key: NODE_ENV

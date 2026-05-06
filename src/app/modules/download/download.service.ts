@@ -1,35 +1,18 @@
-import { existsSync } from "fs";
 import { exec, spawn, execSync } from "child_process";
 import { promisify } from "util";
 import { PassThrough } from "stream";
 import path from "path";
+import { existsSync } from "fs";
 import ApiError from "../../../errors/ApiError.js";
 import httpStatus from "http-status";
 
 const execPromise = promisify(exec);
 
-// Windows = yt-dlp.exe, Linux/Mac = yt-dlp
-// const getBinaryPath = (): string => {
-//   // const isWindows = process.platform === "win32";
-//   // const binaryName = isWindows ? "yt-dlp.exe" : "yt-dlp";
-//   // return path.resolve(process.cwd(), "bin", binaryName);
-//   const platform = process.platform;
-
-//   let binaryName: string;
-
-//   if (platform === "win32") {
-//     binaryName = "yt-dlp.exe";
-//   } else {
-//     binaryName = "yt-dlp";
-//   }
-
-//   return path.resolve(process.cwd(), "bin", binaryName);
-// };
 const getBinaryPath = (): string => {
   const binaryName = process.platform === "win32" ? "yt-dlp.exe" : "yt-dlp";
   const binaryPath = path.resolve(process.cwd(), "bin", binaryName);
 
-  // Production-এ runtime-এ permission ensure করো
+  // Production (Linux) এ runtime-এ permission ensure করো
   if (process.platform !== "win32" && existsSync(binaryPath)) {
     try {
       execSync(`chmod 755 "${binaryPath}"`);
@@ -41,55 +24,125 @@ const getBinaryPath = (): string => {
   return binaryPath;
 };
 
+// tbr (kbps) + duration (sec) থেকে bytes estimate
+const estimateSize = (tbr: number, duration: number): number =>
+  tbr && duration ? Math.round((tbr * 1000 * duration) / 8) : 0;
+
 export const getVideoInfo = async (url: string): Promise<any> => {
   const binary = getBinaryPath();
 
+  if (!existsSync(binary)) {
+    throw new ApiError(
+      httpStatus.INTERNAL_SERVER_ERROR,
+      "yt-dlp binary not found. Server misconfiguration.",
+    );
+  }
+
   try {
-    const { stdout } = await execPromise(
+    const { stdout, stderr } = await execPromise(
       `"${binary}" --dump-single-json --no-playlist --no-warnings "${url}"`,
       {
-        timeout: 30000,
-        maxBuffer: 10 * 1024 * 1024,
+        timeout: 60000,
+        maxBuffer: 20 * 1024 * 1024,
       },
     );
 
-    const data = JSON.parse(stdout.trim());
+    if (stderr) {
+      console.warn("[yt-dlp stderr]", stderr.split("\n")[0]);
+    }
 
-    const formats = (data.formats || [])
-      .filter((f: any) => f.vcodec && f.vcodec !== "none")
-      .map((f: any) => ({
-        formatId: f.format_id,
-        quality: f.format_note || (f.height ? `${f.height}p` : "unknown"),
-        ext: f.ext,
-        filesize: f.filesize || f.filesize_approx || null,
-        hasVideo: f.vcodec !== "none" && !!f.vcodec,
-        hasAudio: f.acodec !== "none" && !!f.acodec,
-        tbr: f.tbr || 0,
-      }))
-      .sort((a: any, b: any) => b.tbr - a.tbr);
+    const trimmed = stdout.trim();
 
-    const videoFormats = formats.filter((f: any) => f.hasVideo && f.hasAudio);
-    const bestFormat = videoFormats[0] || formats[0];
+    if (!trimmed) {
+      throw new ApiError(
+        httpStatus.BAD_REQUEST,
+        "yt-dlp returned empty output. URL may be invalid or unsupported.",
+      );
+    }
+
+    const data = JSON.parse(trimmed);
+    const duration = data.duration || 0;
+    const allFormats: any[] = data.formats || [];
+
+    // Video-only, audio-only, muxed আলাদা করো
+    const videoOnlyFormats = allFormats.filter(
+      (f) =>
+        f.vcodec && f.vcodec !== "none" && (!f.acodec || f.acodec === "none"),
+    );
+    const audioOnlyFormats = allFormats.filter(
+      (f) =>
+        f.acodec && f.acodec !== "none" && (!f.vcodec || f.vcodec === "none"),
+    );
+    const muxedFormats = allFormats.filter(
+      (f) => f.vcodec && f.vcodec !== "none" && f.acodec && f.acodec !== "none",
+    );
+
+    // Best audio format (highest tbr)
+    const bestAudio = [...audioOnlyFormats].sort(
+      (a, b) => (b.tbr || 0) - (a.tbr || 0),
+    )[0];
+
+    const audioTbr = bestAudio?.tbr || 0;
+    const audioSize =
+      bestAudio?.filesize ||
+      bestAudio?.filesize_approx ||
+      estimateSize(audioTbr, duration);
+
+    // Video formats build করো
+    const formats = [...videoOnlyFormats, ...muxedFormats]
+      .map((f) => {
+        const isMuxed = muxedFormats.includes(f);
+        const videoTbr = f.tbr || 0;
+        const videoSize =
+          f.filesize || f.filesize_approx || estimateSize(videoTbr, duration);
+
+        const combinedSize = isMuxed ? videoSize : videoSize + audioSize;
+        const combinedTbr = isMuxed ? videoTbr : videoTbr + audioTbr;
+
+        return {
+          formatId: f.format_id,
+          quality: f.format_note || (f.height ? `${f.height}p` : "unknown"),
+          ext: f.ext,
+          filesize: combinedSize || null,
+          hasVideo: true,
+          hasAudio: isMuxed ? true : !!bestAudio,
+          tbr: combinedTbr,
+          audioFormatId: isMuxed ? null : bestAudio?.format_id || null,
+        };
+      })
+      .sort((a, b) => b.tbr - a.tbr);
+
+    const bestFormat = formats[0];
 
     return {
       title: data.title || "Unknown",
       thumbnail: data.thumbnail || "",
-      duration: data.duration || 0,
+      duration,
       uploader: data.uploader || data.channel || "",
       viewCount: data.view_count || 0,
       bestFormatId: bestFormat?.formatId || "best",
-      formats: videoFormats.length > 0 ? videoFormats : formats,
+      bestAudioFormatId: bestFormat?.audioFormatId || null,
+      formats,
     };
   } catch (error: any) {
+    // Re-throw ApiErrors directly
+    if (error instanceof ApiError) throw error;
+
     if (error.killed || error.signal === "SIGTERM") {
-      throw new ApiError(httpStatus.REQUEST_TIMEOUT, "Request timeout.");
+      throw new ApiError(httpStatus.REQUEST_TIMEOUT, "Request timed out.");
     }
 
-    // binary না থাকলে
     if (error.code === "ENOENT") {
       throw new ApiError(
         httpStatus.INTERNAL_SERVER_ERROR,
-        `yt-dlp binary not found at: ${binary}`,
+        "yt-dlp binary not found.",
+      );
+    }
+
+    if (error instanceof SyntaxError) {
+      throw new ApiError(
+        httpStatus.BAD_REQUEST,
+        "Failed to parse video info. URL may be unsupported.",
       );
     }
 
@@ -113,7 +166,7 @@ export const getVideoInfo = async (url: string): Promise<any> => {
 
     throw new ApiError(
       httpStatus.BAD_REQUEST,
-      `Failed to extract video info: ${errMsg}`,
+      `Failed to extract video info: ${errMsg || "Unknown error"}`,
     );
   }
 };
@@ -121,30 +174,46 @@ export const getVideoInfo = async (url: string): Promise<any> => {
 export const streamVideoDownload = async (
   url: string,
   formatId: string = "best",
+  audioFormatId: string | undefined,
   onStream: (stream: PassThrough, filename: string, mimeType: string) => void,
 ): Promise<void> => {
   const binary = getBinaryPath();
 
-  const formatArg =
-    formatId === "best"
-      ? "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best"
-      : `${formatId}+bestaudio/best`;
+  if (!existsSync(binary)) {
+    throw new ApiError(
+      httpStatus.INTERNAL_SERVER_ERROR,
+      "yt-dlp binary not found.",
+    );
+  }
 
-  // filename বের করা
+  // Format argument build করো
+  let formatArg: string;
+  if (formatId === "best") {
+    formatArg = "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best";
+  } else if (audioFormatId) {
+    formatArg = `${formatId}+${audioFormatId}`;
+  } else {
+    formatArg = `${formatId}+bestaudio/best`;
+  }
+
+  // Filename বের করো
   let filename = "video.mp4";
   try {
     const { stdout } = await execPromise(
       `"${binary}" --print filename -o "%(title)s.%(ext)s" --no-playlist "${url}"`,
-      { timeout: 10000 },
+      { timeout: 15000 },
     );
-    filename = stdout.trim().replace(/[^\w\s.-]/g, "_") || "video.mp4";
+    const raw = stdout.trim();
+    if (raw) {
+      filename = raw.replace(/[<>:"/\\|?*\x00-\x1f]/g, "_") + ".mp4";
+    }
   } catch {
-    // default রাখব
+    // default রাখো
   }
 
   const passThrough = new PassThrough();
 
-  const ytProcess = spawn(binary, [
+  const args = [
     "--no-playlist",
     "--no-warnings",
     "-f",
@@ -154,7 +223,11 @@ export const streamVideoDownload = async (
     "-o",
     "-",
     url,
-  ]);
+  ];
+
+  console.log("[yt-dlp] spawning with args:", args.join(" "));
+
+  const ytProcess = spawn(binary, args);
 
   ytProcess.stdout.pipe(passThrough);
 
@@ -163,16 +236,13 @@ export const streamVideoDownload = async (
   });
 
   ytProcess.on("error", (err: any) => {
-    if (err.code === "ENOENT") {
-      passThrough.destroy(new Error(`yt-dlp.exe not found at: ${binary}`));
-    } else {
-      passThrough.destroy(err);
-    }
+    console.error("[yt-dlp] process error:", err.message);
+    passThrough.destroy(err);
   });
 
   ytProcess.on("close", (code) => {
     if (code !== 0 && code !== null) {
-      passThrough.destroy(new Error(`Download failed with code ${code}`));
+      passThrough.destroy(new Error(`yt-dlp exited with code ${code}`));
     } else {
       passThrough.end();
     }

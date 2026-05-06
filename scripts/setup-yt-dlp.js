@@ -1,8 +1,6 @@
 import { execSync } from "child_process";
-import { existsSync, mkdirSync, chmodSync, statSync } from "fs";
+import { existsSync, mkdirSync, chmodSync, statSync, unlinkSync } from "fs";
 import path from "path";
-import https from "https";
-import fs from "fs";
 import { fileURLToPath } from "url";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -13,75 +11,73 @@ const BINARY_PATH = path.join(BIN_DIR, "yt-dlp");
 const YT_DLP_URL =
   "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux";
 
-async function download(url, dest) {
-  return new Promise((resolve, reject) => {
-    const file = fs.createWriteStream(dest);
-
-    const request = (urlToFetch) => {
-      https
-        .get(urlToFetch, (res) => {
-          if (res.statusCode === 302 || res.statusCode === 301) {
-            file.close();
-            request(res.headers.location);
-            return;
-          }
-          res.pipe(file);
-          file.on("finish", () => file.close(resolve));
-        })
-        .on("error", (err) => {
-          if (existsSync(dest)) fs.unlinkSync(dest);
-          reject(err);
-        });
-    };
-
-    request(url);
-  });
-}
-
 async function setup() {
+  console.log("=== yt-dlp Setup Starting ===");
+  console.log("BIN_DIR:", BIN_DIR);
+  console.log("BINARY_PATH:", BINARY_PATH);
+
   // bin directory বানাও
   if (!existsSync(BIN_DIR)) {
     mkdirSync(BIN_DIR, { recursive: true });
-    console.log("Created bin directory:", BIN_DIR);
+    console.log("Created bin directory.");
   }
 
-  // আগে থাকলে size check করো, corrupt হলে re-download
+  // আগে থাকলে size check করো
   if (existsSync(BINARY_PATH)) {
     const size = statSync(BINARY_PATH).size;
     console.log("Existing binary size:", size, "bytes");
 
     if (size < 1000000) {
-      console.log("Binary too small (corrupt), re-downloading...");
-      fs.unlinkSync(BINARY_PATH);
+      console.log(
+        "Binary corrupt or too small, deleting and re-downloading...",
+      );
+      unlinkSync(BINARY_PATH);
     } else {
-      console.log("Binary already exists and looks good.");
-      // permission re-apply করো
-      chmodSync(BINARY_PATH, 0o755);
-      execSync(`chmod 755 "${BINARY_PATH}"`);
-      const version = execSync(`"${BINARY_PATH}" --version`).toString().trim();
-      console.log("yt-dlp version:", version);
+      console.log("Binary already exists and is valid.");
+      applyPermissions();
+      verifyBinary();
       return;
     }
   }
 
-  // Download করো
-  console.log("Downloading yt-dlp from:", YT_DLP_URL);
-  await download(YT_DLP_URL, BINARY_PATH);
-  console.log("Download complete.");
+  // curl দিয়ে download — redirect automatically handle করে
+  console.log("Downloading yt-dlp via curl...");
+  execSync(
+    `curl -L --retry 3 --retry-delay 2 "${YT_DLP_URL}" -o "${BINARY_PATH}"`,
+    { stdio: "inherit" },
+  );
 
-  // Permission দাও
+  const size = statSync(BINARY_PATH).size;
+  console.log("Downloaded binary size:", size, "bytes");
+
+  if (size < 1000000) {
+    console.error("Downloaded binary is too small — download may have failed.");
+    process.exit(1);
+  }
+
+  applyPermissions();
+  verifyBinary();
+  console.log("=== yt-dlp Setup Complete ===");
+}
+
+function applyPermissions() {
   chmodSync(BINARY_PATH, 0o755);
   execSync(`chmod 755 "${BINARY_PATH}"`);
+  const result = execSync(`ls -la "${BINARY_PATH}"`).toString().trim();
+  console.log("Permissions:", result);
+}
 
-  // Verify
-  const result = execSync(`ls -la "${BINARY_PATH}"`).toString();
-  console.log("Permission check:", result);
-
-  const version = execSync(`"${BINARY_PATH}" --version`).toString().trim();
-  console.log("yt-dlp version:", version);
+function verifyBinary() {
+  try {
+    const version = execSync(`"${BINARY_PATH}" --version`).toString().trim();
+    console.log("yt-dlp version:", version);
+  } catch (e) {
+    console.error("yt-dlp verification failed:", e.message);
+    process.exit(1);
+  }
 }
 
 setup().catch((err) => {
-  console.error("Failed to setup yt-dlp:", err);
+  console.error("Setup failed:", err);
   process.exit(1);
 });
