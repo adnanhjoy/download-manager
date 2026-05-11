@@ -3,7 +3,7 @@ import { promisify } from "util";
 import path from "path";
 import os from "os";
 import { existsSync } from "fs";
-import { mkdtemp, readdir, rm, stat } from "fs/promises";
+import { mkdtemp, readdir, rm, stat, writeFile } from "fs/promises";
 import ApiError from "../../../errors/ApiError.js";
 import httpStatus from "http-status";
 
@@ -31,6 +31,7 @@ export type VideoDownload =
 const infoCache = new Map<string, CacheEntry>();
 const CACHE_TTL = 15 * 60 * 1000;
 const MAX_CACHE_ENTRIES = 100;
+let cookiesPathPromise: Promise<string | null> | null = null;
 
 const getCached = (url: string) => {
   const entry = infoCache.get(url);
@@ -58,6 +59,87 @@ const getBinaryPath = (): string => {
   }
 
   return binaryPath;
+};
+
+const getCookiesPath = async () => {
+  if (cookiesPathPromise) return cookiesPathPromise;
+
+  cookiesPathPromise = (async () => {
+    const configuredPath = process.env.YT_DLP_COOKIES_PATH;
+    if (configuredPath && existsSync(configuredPath)) return configuredPath;
+
+    const encodedCookies = process.env.YT_DLP_COOKIES_BASE64;
+    if (!encodedCookies) return null;
+
+    const cookiesPath = path.join(os.tmpdir(), "yt-dlp-cookies.txt");
+    await writeFile(cookiesPath, Buffer.from(encodedCookies, "base64"), {
+      mode: 0o600,
+    });
+
+    return cookiesPath;
+  })();
+
+  return cookiesPathPromise;
+};
+
+const getCookieArgs = async () => {
+  const cookiesPath = await getCookiesPath();
+  return cookiesPath ? ["--cookies", cookiesPath] : [];
+};
+
+const getRestrictionMessage = () =>
+  "This video is restricted by the provider. For YouTube/TikTok protected, age-restricted, private, region-blocked, or bot-check videos, configure YT_DLP_COOKIES_BASE64 on Render with a Netscape cookies.txt export from an account that can access the video.";
+
+const toApiError = (error: any) => {
+  if (error instanceof ApiError) return error;
+
+  const errMsg = (error.stderr || error.message || "").split("\n")[0];
+  const lowerMessage = (error.stderr || error.message || "").toLowerCase();
+
+  if (error.killed || error.signal === "SIGTERM") {
+    return new ApiError(httpStatus.REQUEST_TIMEOUT, "Request timed out.");
+  }
+  if (error.code === "ENOENT") {
+    return new ApiError(
+      httpStatus.INTERNAL_SERVER_ERROR,
+      "yt-dlp binary not found.",
+    );
+  }
+  if (error instanceof SyntaxError) {
+    return new ApiError(httpStatus.BAD_REQUEST, "Failed to parse video info.");
+  }
+  if (lowerMessage.includes("unsupported url")) {
+    return new ApiError(httpStatus.BAD_REQUEST, "This URL is not supported.");
+  }
+  if (
+    lowerMessage.includes("sign in") ||
+    lowerMessage.includes("login") ||
+    lowerMessage.includes("cookies") ||
+    lowerMessage.includes("private video") ||
+    lowerMessage.includes("age-restricted") ||
+    lowerMessage.includes("age restricted") ||
+    lowerMessage.includes("confirm your age") ||
+    lowerMessage.includes("not a bot") ||
+    lowerMessage.includes("robot") ||
+    lowerMessage.includes("forbidden") ||
+    lowerMessage.includes("http error 403")
+  ) {
+    return new ApiError(httpStatus.FORBIDDEN, getRestrictionMessage());
+  }
+  if (
+    lowerMessage.includes("video unavailable") ||
+    lowerMessage.includes("not available")
+  ) {
+    return new ApiError(
+      httpStatus.NOT_FOUND,
+      "Video is unavailable, removed, or not accessible from this server region.",
+    );
+  }
+
+  return new ApiError(
+    httpStatus.BAD_REQUEST,
+    `Failed to process video: ${errMsg || "Unknown error"}`,
+  );
 };
 
 const estimateSize = (tbr: number, duration: number): number =>
@@ -125,6 +207,7 @@ export const getVideoInfo = async (url: string): Promise<any> => {
   }
 
   try {
+    const cookieArgs = await getCookieArgs();
     const { stdout, stderr } = await execFilePromise(
       binary,
       [
@@ -140,6 +223,7 @@ export const getVideoInfo = async (url: string): Promise<any> => {
         "1",
         "--socket-timeout",
         "8",
+        ...cookieArgs,
         url,
       ],
       { timeout: 60000, maxBuffer: 20 * 1024 * 1024 },
@@ -220,38 +304,7 @@ export const getVideoInfo = async (url: string): Promise<any> => {
     setCache(url, result);
     return result;
   } catch (error: any) {
-    if (error instanceof ApiError) throw error;
-    if (error.killed || error.signal === "SIGTERM") {
-      throw new ApiError(httpStatus.REQUEST_TIMEOUT, "Request timed out.");
-    }
-    if (error.code === "ENOENT") {
-      throw new ApiError(
-        httpStatus.INTERNAL_SERVER_ERROR,
-        "yt-dlp binary not found.",
-      );
-    }
-    if (error instanceof SyntaxError) {
-      throw new ApiError(httpStatus.BAD_REQUEST, "Failed to parse video info.");
-    }
-
-    const errMsg = (error.stderr || error.message || "").split("\n")[0];
-    if (errMsg.includes("Unsupported URL"))
-      throw new ApiError(httpStatus.BAD_REQUEST, "This URL is not supported.");
-    if (
-      errMsg.includes("Video unavailable") ||
-      errMsg.includes("Private video")
-    )
-      throw new ApiError(
-        httpStatus.NOT_FOUND,
-        "Video is unavailable or private.",
-      );
-    if (errMsg.includes("Sign in") || errMsg.includes("age"))
-      throw new ApiError(httpStatus.FORBIDDEN, "This video requires login.");
-
-    throw new ApiError(
-      httpStatus.BAD_REQUEST,
-      `Failed to extract video info: ${errMsg || "Unknown error"}`,
-    );
+    throw toApiError(error);
   }
 };
 
@@ -273,6 +326,7 @@ export const createVideoDownload = async (
   const filename = sanitizeFilename(
     cachedInfo?.title ? `${cachedInfo.title}.mp4` : "video.mp4",
   );
+  const cookieArgs = await getCookieArgs();
 
   if (preferRedirect && !audioFormatId) {
     try {
@@ -293,6 +347,7 @@ export const createVideoDownload = async (
           "8",
           "-f",
           buildFastFormat(formatId),
+          ...cookieArgs,
           url,
         ],
         { timeout: 20000, maxBuffer: 2 * 1024 * 1024 },
@@ -340,6 +395,7 @@ export const createVideoDownload = async (
       "mp4",
       "-o",
       outputTemplate,
+      ...cookieArgs,
       url,
     ]);
     let stderr = "";
@@ -364,7 +420,7 @@ export const createVideoDownload = async (
     });
   }).catch(async (error) => {
     await rm(tempDir, { recursive: true, force: true });
-    throw error;
+    throw toApiError(error);
   });
 
   const files = await readdir(tempDir);

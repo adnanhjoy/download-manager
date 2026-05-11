@@ -80,17 +80,36 @@ npm start
 ### GET /api/v1/download/info?url={video_url}
 Returns video metadata (title, thumbnail, duration, formats)
 
-### POST /api/v1/download
-Downloads video
-```json
-{
-  "url": "https://youtube.com/watch?v=...",
-  "format": "best"
-}
-```
+### GET /api/v1/download/stream?url={video_url}
+Fastest download mode. Redirects the browser to the provider's signed media URL
+when possible.
+
+### GET /api/v1/download/stream?url={video_url}&proxy=true
+Server-side download mode. The API downloads/remuxes to a finalized MP4 in the
+temporary directory, streams it to the browser, then deletes the temp file.
 
 ### GET /api/v1/download/health
 Returns server health status
+
+## Production Notes for YouTube/TikTok
+
+Some providers block anonymous server downloads, especially YouTube and TikTok
+requests from datacenter IPs. For protected, age-restricted, private,
+region-blocked, or bot-check videos, configure one of these Render environment
+variables:
+
+```env
+YT_DLP_COOKIES_BASE64=<base64 encoded Netscape cookies.txt>
+```
+
+or:
+
+```env
+YT_DLP_COOKIES_PATH=/path/to/cookies.txt
+```
+
+For best performance, call `/download/stream` directly when the user clicks
+download. Only call `/download/info` when the UI needs metadata/format choices.
 
 ## API Documentation
 

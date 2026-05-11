@@ -22,25 +22,13 @@ async function setup() {
     console.log("Created bin directory.");
   }
 
-  // আগে থাকলে size check করো
   if (existsSync(BINARY_PATH)) {
     const size = statSync(BINARY_PATH).size;
     console.log("Existing binary size:", size, "bytes");
-
-    if (size < 1000000) {
-      console.log(
-        "Binary corrupt or too small, deleting and re-downloading...",
-      );
-      unlinkSync(BINARY_PATH);
-    } else {
-      console.log("Binary already exists and is valid.");
-      applyPermissions();
-      verifyBinary();
-      return;
-    }
+    console.log("Removing existing binary to install latest yt-dlp...");
+    unlinkSync(BINARY_PATH);
   }
 
-  // curl দিয়ে download — redirect automatically handle করে
   console.log("Downloading yt-dlp via curl...");
   execSync(
     `curl -L --retry 3 --retry-delay 2 "${YT_DLP_URL}" -o "${BINARY_PATH}"`,
