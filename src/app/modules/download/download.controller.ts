@@ -1,8 +1,30 @@
 import { Request, Response } from "express";
+import { createReadStream } from "fs";
 import { catchAsync } from "../../../utils/catchAsync.js";
 import { sendResponse } from "../../../utils/sendResponse.js";
 import httpStatus from "http-status";
-import { getVideoInfo, streamVideoDownload } from "./download.service.js";
+import { createVideoDownload, getVideoInfo } from "./download.service.js";
+
+const toAsciiFilename = (filename: string) =>
+  filename.replace(/[^\x20-\x7e]/g, "_").replace(/["\\]/g, "_");
+
+const setDownloadHeaders = (
+  res: Response,
+  filename: string,
+  mimeType: string,
+  size?: number,
+) => {
+  const asciiFilename = toAsciiFilename(filename);
+
+  res.setHeader(
+    "Content-Disposition",
+    `attachment; filename="${asciiFilename}"; filename*=UTF-8''${encodeURIComponent(filename)}`,
+  );
+  res.setHeader("Content-Type", mimeType);
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("Cache-Control", "no-store");
+  if (size !== undefined) res.setHeader("Content-Length", String(size));
+};
 
 const getVideoInfoController = catchAsync(
   async (req: Request, res: Response) => {
@@ -45,38 +67,54 @@ const downloadVideoController = catchAsync(
     const audioFmtId =
       typeof audioFormatId === "string" ? audioFormatId : undefined;
 
-    await streamVideoDownload(
-      url,
-      fmtId,
-      audioFmtId,
-      (stream, filename, mimeType) => {
-        res.setHeader(
-          "Content-Disposition",
-          `attachment; filename="${encodeURIComponent(filename)}"`,
-        );
-        res.setHeader("Content-Type", mimeType);
-        res.setHeader("Transfer-Encoding", "chunked");
+    const download = await createVideoDownload(url, fmtId, audioFmtId);
 
-        stream.pipe(res);
+    if (download.type === "stream") {
+      setDownloadHeaders(res, download.filename, download.mimeType);
+      download.stream.pipe(res);
 
-        stream.on("error", (err) => {
-          console.error("[Stream error]:", err.message);
-          if (!res.headersSent) {
-            res.status(500).json({
-              success: false,
-              message: "Download failed. Please try again.",
-            });
-          } else {
-            res.destroy();
-          }
+      download.stream.on("error", (err) => {
+        console.error("[Stream error]:", err.message);
+        if (!res.headersSent) {
+          res.status(500).json({
+            success: false,
+            message: "Download failed. Please try again.",
+          });
+        } else {
+          res.destroy();
+        }
+      });
+
+      req.on("close", () => {
+        if (!download.process.killed) download.process.kill("SIGTERM");
+        download.stream.destroy();
+      });
+
+      return;
+    }
+
+    setDownloadHeaders(res, download.filename, download.mimeType, download.size);
+    const fileStream = createReadStream(download.filePath);
+
+    fileStream.pipe(res);
+    fileStream.on("error", (err) => {
+      console.error("[File stream error]:", err.message);
+      if (!res.headersSent) {
+        res.status(500).json({
+          success: false,
+          message: "Download failed. Please try again.",
         });
+      } else {
+        res.destroy();
+      }
+    });
 
-        req.on("close", () => {
-          console.log("[Client disconnected] destroying stream.");
-          stream.destroy();
-        });
-      },
-    );
+    res.on("close", () => {
+      fileStream.destroy();
+      download.cleanup().catch((err) => {
+        console.error("[Temp cleanup error]:", err.message);
+      });
+    });
   },
 );
 
