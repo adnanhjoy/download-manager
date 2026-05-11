@@ -69,30 +69,6 @@ const downloadVideoController = catchAsync(
 
     const download = await createVideoDownload(url, fmtId, audioFmtId);
 
-    if (download.type === "stream") {
-      setDownloadHeaders(res, download.filename, download.mimeType);
-      download.stream.pipe(res);
-
-      download.stream.on("error", (err) => {
-        console.error("[Stream error]:", err.message);
-        if (!res.headersSent) {
-          res.status(500).json({
-            success: false,
-            message: "Download failed. Please try again.",
-          });
-        } else {
-          res.destroy();
-        }
-      });
-
-      req.on("close", () => {
-        if (!download.process.killed) download.process.kill("SIGTERM");
-        download.stream.destroy();
-      });
-
-      return;
-    }
-
     setDownloadHeaders(res, download.filename, download.mimeType, download.size);
     const fileStream = createReadStream(download.filePath);
 

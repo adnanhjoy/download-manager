@@ -1,6 +1,5 @@
-import { ChildProcessWithoutNullStreams, execFile, spawn, execSync } from "child_process";
+import { execFile, spawn, execSync } from "child_process";
 import { promisify } from "util";
-import { PassThrough } from "stream";
 import path from "path";
 import os from "os";
 import { existsSync } from "fs";
@@ -16,21 +15,13 @@ interface CacheEntry {
 }
 
 export type VideoDownload =
-  | {
-      type: "stream";
-      stream: PassThrough;
-      process: ChildProcessWithoutNullStreams;
-      filename: string;
-      mimeType: string;
-    }
-  | {
-      type: "file";
-      filePath: string;
-      filename: string;
-      mimeType: string;
-      size: number;
-      cleanup: () => Promise<void>;
-    };
+  {
+    filePath: string;
+    filename: string;
+    mimeType: string;
+    size: number;
+    cleanup: () => Promise<void>;
+  };
 
 const infoCache = new Map<string, CacheEntry>();
 const CACHE_TTL = 15 * 60 * 1000;
@@ -87,12 +78,14 @@ const buildMergeFormat = (formatId: string, audioFormatId?: string) => {
   return `${formatId}+bestaudio[ext=m4a]/${formatId}/best[ext=mp4][vcodec!=none][acodec!=none]/best`;
 };
 
-const buildStreamFormat = (formatId: string) => {
+const buildDownloadFormat = (formatId: string, audioFormatId?: string) => {
   if (formatId === "best") {
     return "best[ext=mp4][vcodec!=none][acodec!=none]/best[vcodec!=none][acodec!=none]/best";
   }
 
-  return formatId;
+  if (audioFormatId) return buildMergeFormat(formatId, audioFormatId);
+
+  return `${formatId}+bestaudio[ext=m4a]/${formatId}/best[ext=mp4][vcodec!=none][acodec!=none]/best`;
 };
 
 const getMimeType = (filename: string) => {
@@ -264,49 +257,9 @@ export const createVideoDownload = async (
     cachedInfo?.title ? `${cachedInfo.title}.mp4` : "video.mp4",
   );
 
-  if (!audioFormatId) {
-    const passThrough = new PassThrough();
-    const formatArg = buildStreamFormat(formatId);
-    const ytProcess = spawn(binary, [
-      "--no-playlist",
-      "--no-warnings",
-      "--no-check-certificates",
-      "--no-call-home",
-      "--concurrent-fragments",
-      "4",
-      "-f",
-      formatArg,
-      "-o",
-      "-",
-      url,
-    ]);
-
-    ytProcess.stdout.pipe(passThrough);
-    ytProcess.stderr.on("data", (data: Buffer) =>
-      process.stderr.write(`[yt-dlp] ${data.toString()}`),
-    );
-    ytProcess.on("error", (err: Error) => passThrough.destroy(err));
-    ytProcess.on("close", (code) => {
-      if (code !== 0 && code !== null) {
-        passThrough.destroy(new Error(`yt-dlp exited with code ${code}`));
-        return;
-      }
-
-      passThrough.end();
-    });
-
-    return {
-      type: "stream",
-      stream: passThrough,
-      process: ytProcess,
-      filename,
-      mimeType: getMimeType(filename),
-    };
-  }
-
   const tempDir = await mkdtemp(path.join(os.tmpdir(), "download-manager-"));
   const outputTemplate = path.join(tempDir, "download.%(ext)s");
-  const formatArg = buildMergeFormat(formatId, audioFormatId);
+  const formatArg = buildDownloadFormat(formatId, audioFormatId);
 
   await new Promise<void>((resolve, reject) => {
     const ytProcess = spawn(binary, [
@@ -319,6 +272,8 @@ export const createVideoDownload = async (
       "-f",
       formatArg,
       "--merge-output-format",
+      "mp4",
+      "--remux-video",
       "mp4",
       "-o",
       outputTemplate,
@@ -364,7 +319,6 @@ export const createVideoDownload = async (
   }
 
   return {
-    type: "file",
     filePath,
     filename,
     mimeType: "video/mp4",
