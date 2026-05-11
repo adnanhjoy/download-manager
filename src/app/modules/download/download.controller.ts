@@ -52,7 +52,7 @@ const getVideoInfoController = catchAsync(
 
 const downloadVideoController = catchAsync(
   async (req: Request, res: Response) => {
-    const { url, formatId, audioFormatId } = req.query;
+    const { url, formatId, audioFormatId, proxy } = req.query;
 
     if (!url || typeof url !== "string") {
       return sendResponse(res, {
@@ -66,8 +66,19 @@ const downloadVideoController = catchAsync(
     const fmtId = typeof formatId === "string" ? formatId : "best";
     const audioFmtId =
       typeof audioFormatId === "string" ? audioFormatId : undefined;
+    const preferRedirect = proxy !== "true";
 
-    const download = await createVideoDownload(url, fmtId, audioFmtId);
+    const download = await createVideoDownload(
+      url,
+      fmtId,
+      audioFmtId,
+      preferRedirect,
+    );
+
+    if (download.type === "redirect") {
+      res.redirect(302, download.url);
+      return;
+    }
 
     setDownloadHeaders(res, download.filename, download.mimeType, download.size);
     const fileStream = createReadStream(download.filePath);

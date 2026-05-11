@@ -15,13 +15,18 @@ interface CacheEntry {
 }
 
 export type VideoDownload =
-  {
-    filePath: string;
-    filename: string;
-    mimeType: string;
-    size: number;
-    cleanup: () => Promise<void>;
-  };
+  | {
+      type: "redirect";
+      url: string;
+    }
+  | {
+      type: "file";
+      filePath: string;
+      filename: string;
+      mimeType: string;
+      size: number;
+      cleanup: () => Promise<void>;
+    };
 
 const infoCache = new Map<string, CacheEntry>();
 const CACHE_TTL = 15 * 60 * 1000;
@@ -88,6 +93,14 @@ const buildDownloadFormat = (formatId: string, audioFormatId?: string) => {
   return `${formatId}+bestaudio[ext=m4a]/${formatId}/best[ext=mp4][vcodec!=none][acodec!=none]/best`;
 };
 
+const buildFastFormat = (formatId: string) => {
+  if (formatId === "best") {
+    return "best[ext=mp4][vcodec!=none][acodec!=none]/best[vcodec!=none][acodec!=none]";
+  }
+
+  return formatId;
+};
+
 const getMimeType = (filename: string) => {
   const ext = path.extname(filename).toLowerCase();
   if (ext === ".webm") return "video/webm";
@@ -120,10 +133,13 @@ export const getVideoInfo = async (url: string): Promise<any> => {
         "--no-warnings",
         "--no-check-certificates",
         "--extractor-retries",
+        "0",
+        "--retries",
+        "1",
+        "--fragment-retries",
         "1",
         "--socket-timeout",
-        "15",
-        "--no-call-home",
+        "8",
         url,
       ],
       { timeout: 60000, maxBuffer: 20 * 1024 * 1024 },
@@ -243,6 +259,7 @@ export const createVideoDownload = async (
   url: string,
   formatId = "best",
   audioFormatId?: string,
+  preferRedirect = true,
 ): Promise<VideoDownload> => {
   const binary = getBinaryPath();
   if (!existsSync(binary)) {
@@ -257,6 +274,45 @@ export const createVideoDownload = async (
     cachedInfo?.title ? `${cachedInfo.title}.mp4` : "video.mp4",
   );
 
+  if (preferRedirect && !audioFormatId) {
+    try {
+      const { stdout } = await execFilePromise(
+        binary,
+        [
+          "--get-url",
+          "--no-playlist",
+          "--no-warnings",
+          "--no-check-certificates",
+          "--extractor-retries",
+          "0",
+          "--retries",
+          "1",
+          "--fragment-retries",
+          "1",
+          "--socket-timeout",
+          "8",
+          "-f",
+          buildFastFormat(formatId),
+          url,
+        ],
+        { timeout: 20000, maxBuffer: 2 * 1024 * 1024 },
+      );
+      const directUrl = stdout
+        .trim()
+        .split(/\r?\n/)
+        .find((line) => /^https?:\/\//.test(line));
+
+      if (directUrl) {
+        return { type: "redirect", url: directUrl };
+      }
+    } catch (error: any) {
+      console.warn(
+        "[yt-dlp fast redirect failed]",
+        (error.stderr || error.message || "").split("\n")[0],
+      );
+    }
+  }
+
   const tempDir = await mkdtemp(path.join(os.tmpdir(), "download-manager-"));
   const outputTemplate = path.join(tempDir, "download.%(ext)s");
   const formatArg = buildDownloadFormat(formatId, audioFormatId);
@@ -266,7 +322,14 @@ export const createVideoDownload = async (
       "--no-playlist",
       "--no-warnings",
       "--no-check-certificates",
-      "--no-call-home",
+      "--extractor-retries",
+      "1",
+      "--retries",
+      "1",
+      "--fragment-retries",
+      "1",
+      "--socket-timeout",
+      "15",
       "--concurrent-fragments",
       "4",
       "-f",
@@ -319,6 +382,7 @@ export const createVideoDownload = async (
   }
 
   return {
+    type: "file",
     filePath,
     filename,
     mimeType: "video/mp4",
