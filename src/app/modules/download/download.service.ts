@@ -1,11 +1,25 @@
-import { execFile, spawn, execSync } from "child_process";
+import { execFile, spawn } from "child_process";
 import { promisify } from "util";
 import path from "path";
 import os from "os";
-import { existsSync } from "fs";
-import { mkdtemp, readdir, rm, stat, writeFile } from "fs/promises";
+import { mkdtemp, readdir, rm, stat } from "fs/promises";
 import ApiError from "../../../errors/ApiError.js";
 import httpStatus from "http-status";
+import {
+  assertBinary,
+  assertPublicUrl,
+  detectPlatform,
+  getCookieArgs,
+  getFfmpegArgs,
+  sanitizeFilename,
+  toApiError,
+} from "./download.utils.js";
+import {
+  isDirectFileType,
+  probeDirect,
+  sniffMediaUrls,
+} from "./download.direct.js";
+import { IMediaInfo, IQualityOption } from "./download.interface.js";
 
 const execFilePromise = promisify(execFile);
 
@@ -31,9 +45,9 @@ export type VideoDownload =
 const infoCache = new Map<string, CacheEntry>();
 const CACHE_TTL = 15 * 60 * 1000;
 const MAX_CACHE_ENTRIES = 100;
-let cookiesPathPromise: Promise<string | null> | null = null;
+const MAX_PLAYLIST_ENTRIES = 500;
 
-const getCached = (url: string) => {
+export const getCached = (url: string) => {
   const entry = infoCache.get(url);
   if (entry && entry.expiresAt > Date.now()) return entry.data;
   infoCache.delete(url);
@@ -48,111 +62,288 @@ const setCache = (url: string, data: any) => {
   infoCache.set(url, { data, expiresAt: Date.now() + CACHE_TTL });
 };
 
-const getBinaryPath = (): string => {
-  const binaryName = process.platform === "win32" ? "yt-dlp.exe" : "yt-dlp";
-  const binaryPath = path.resolve(process.cwd(), "bin", binaryName);
-
-  if (process.platform !== "win32" && existsSync(binaryPath)) {
-    try {
-      execSync(`chmod 755 "${binaryPath}"`, { stdio: "ignore" });
-    } catch {}
-  }
-
-  return binaryPath;
-};
-
-const getCookiesPath = async () => {
-  if (cookiesPathPromise) return cookiesPathPromise;
-
-  cookiesPathPromise = (async () => {
-    const configuredPath = process.env.YT_DLP_COOKIES_PATH;
-    if (configuredPath && existsSync(configuredPath)) return configuredPath;
-
-    const encodedCookies = process.env.YT_DLP_COOKIES_BASE64;
-    if (!encodedCookies) return null;
-
-    const cookiesPath = path.join(os.tmpdir(), "yt-dlp-cookies.txt");
-    await writeFile(cookiesPath, Buffer.from(encodedCookies, "base64"), {
-      mode: 0o600,
-    });
-
-    return cookiesPath;
-  })();
-
-  return cookiesPathPromise;
-};
-
-const getCookieArgs = async () => {
-  const cookiesPath = await getCookiesPath();
-  return cookiesPath ? ["--cookies", cookiesPath] : [];
-};
-
-const getRestrictionMessage = () =>
-  "This video is restricted by the provider. For YouTube/TikTok protected, age-restricted, private, region-blocked, or bot-check videos, configure YT_DLP_COOKIES_BASE64 on Render with a Netscape cookies.txt export from an account that can access the video.";
-
-const toApiError = (error: any) => {
-  if (error instanceof ApiError) return error;
-
-  const errMsg = (error.stderr || error.message || "").split("\n")[0];
-  const lowerMessage = (error.stderr || error.message || "").toLowerCase();
-
-  if (error.killed || error.signal === "SIGTERM") {
-    return new ApiError(httpStatus.REQUEST_TIMEOUT, "Request timed out.");
-  }
-  if (error.code === "ENOENT") {
-    return new ApiError(
-      httpStatus.INTERNAL_SERVER_ERROR,
-      "yt-dlp binary not found.",
-    );
-  }
-  if (error instanceof SyntaxError) {
-    return new ApiError(httpStatus.BAD_REQUEST, "Failed to parse video info.");
-  }
-  if (lowerMessage.includes("unsupported url")) {
-    return new ApiError(httpStatus.BAD_REQUEST, "This URL is not supported.");
-  }
-  if (
-    lowerMessage.includes("sign in") ||
-    lowerMessage.includes("login") ||
-    lowerMessage.includes("cookies") ||
-    lowerMessage.includes("private video") ||
-    lowerMessage.includes("age-restricted") ||
-    lowerMessage.includes("age restricted") ||
-    lowerMessage.includes("confirm your age") ||
-    lowerMessage.includes("not a bot") ||
-    lowerMessage.includes("robot") ||
-    lowerMessage.includes("forbidden") ||
-    lowerMessage.includes("http error 403")
-  ) {
-    return new ApiError(httpStatus.FORBIDDEN, getRestrictionMessage());
-  }
-  if (
-    lowerMessage.includes("video unavailable") ||
-    lowerMessage.includes("not available")
-  ) {
-    return new ApiError(
-      httpStatus.NOT_FOUND,
-      "Video is unavailable, removed, or not accessible from this server region.",
-    );
-  }
-
-  return new ApiError(
-    httpStatus.BAD_REQUEST,
-    `Failed to process video: ${errMsg || "Unknown error"}`,
-  );
-};
-
 const estimateSize = (tbr: number, duration: number): number =>
   tbr && duration ? Math.round((tbr * 1000 * duration) / 8) : 0;
 
-const sanitizeFilename = (value: string, fallback = "video.mp4") => {
-  const sanitized = value
-    .replace(/[<>:"/\\|?*\x00-\x1f]/g, "_")
-    .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, 200);
+const formatSize = (f: any, duration: number) =>
+  f?.filesize || f?.filesize_approx || estimateSize(f?.tbr || 0, duration);
 
-  return sanitized || fallback;
+const resolutionLabel = (height: number) => {
+  if (height >= 4320) return "8K";
+  if (height >= 2160) return "4K";
+  if (height >= 1440) return "2K";
+  if (height >= 720) return "HD";
+  return "";
+};
+
+const pickThumbnail = (data: any) =>
+  data.thumbnail ||
+  (Array.isArray(data.thumbnails) && data.thumbnails.length > 0
+    ? data.thumbnails[data.thumbnails.length - 1].url
+    : "");
+
+// One option per resolution (best stream of that height + best audio), plus audio extraction
+const buildQualityOptions = (
+  allFormats: any[],
+  duration: number,
+): IQualityOption[] => {
+  const audioOnly = allFormats.filter(
+    (f) => f.acodec && f.acodec !== "none" && (!f.vcodec || f.vcodec === "none"),
+  );
+  const bestAudio = [...audioOnly].sort((a, b) => (b.tbr || 0) - (a.tbr || 0))[0];
+  const audioSize = formatSize(bestAudio, duration);
+
+  const byHeight = new Map<number, any>();
+  for (const f of allFormats) {
+    if (!f.vcodec || f.vcodec === "none" || !f.height) continue;
+    const current = byHeight.get(f.height);
+    const score = (x: any) => (x.fps || 0) * 1e6 + (x.tbr || 0);
+    if (!current || score(f) > score(current)) byHeight.set(f.height, f);
+  }
+
+  const videoOptions: IQualityOption[] = [...byHeight.entries()]
+    .sort((a, b) => b[0] - a[0])
+    .map(([height, f]) => {
+      const hasAudio = f.acodec && f.acodec !== "none";
+      const size = formatSize(f, duration) + (hasAudio ? 0 : audioSize);
+      const fps = f.fps && f.fps > 30 ? Math.round(f.fps) : null;
+      const hdr = !!f.dynamic_range && f.dynamic_range !== "SDR";
+
+      return {
+        id: `v:${height}`,
+        kind: "video" as const,
+        label: `${height}p${fps ? fps : ""}`,
+        badge: resolutionLabel(height),
+        ext: "mp4",
+        height,
+        fps,
+        hdr,
+        filesize: size || null,
+        note: [f.vcodec?.split(".")[0], hdr ? "HDR" : ""]
+          .filter(Boolean)
+          .join(" · "),
+      };
+    });
+
+  // Sites without height info (some TikTok/Instagram/generic) still get a "best" option
+  if (videoOptions.length === 0 && allFormats.some((f) => f.vcodec !== "none")) {
+    const best = [...allFormats].sort((a, b) => (b.tbr || 0) - (a.tbr || 0))[0];
+    videoOptions.push({
+      id: "best",
+      kind: "video",
+      label: "Best quality",
+      badge: "",
+      ext: best?.ext === "webm" ? "webm" : "mp4",
+      height: null,
+      fps: null,
+      hdr: false,
+      filesize: formatSize(best, duration) || null,
+      note: "",
+    });
+  }
+
+  const audioOptions: IQualityOption[] =
+    bestAudio || videoOptions.length > 0
+      ? [
+          {
+            id: "a:mp3",
+            kind: "audio",
+            label: "MP3",
+            badge: "320k",
+            ext: "mp3",
+            height: null,
+            fps: null,
+            hdr: false,
+            filesize: duration ? Math.round((320 * 1000 * duration) / 8) : null,
+            note: "Best compatibility",
+          },
+          {
+            id: "a:m4a",
+            kind: "audio",
+            label: "M4A",
+            badge: "AAC",
+            ext: "m4a",
+            height: null,
+            fps: null,
+            hdr: false,
+            filesize: audioSize || null,
+            note: "Original quality",
+          },
+        ]
+      : [];
+
+  return [...videoOptions, ...audioOptions];
+};
+
+const runInfo = async (url: string) => {
+  const binary = assertBinary();
+  const cookieArgs = await getCookieArgs();
+  const { stdout, stderr } = await execFilePromise(
+    binary,
+    [
+      "--dump-single-json",
+      "--no-playlist",
+      "--flat-playlist",
+      "--no-warnings",
+      "--no-check-certificates",
+      "--extractor-retries",
+      "1",
+      "--retries",
+      "1",
+      "--socket-timeout",
+      "10",
+      ...cookieArgs,
+      url,
+    ],
+    { timeout: 60000, maxBuffer: 50 * 1024 * 1024 },
+  );
+
+  if (stderr) console.warn("[yt-dlp stderr]", stderr.split("\n")[0]);
+
+  const trimmed = stdout.trim();
+  if (!trimmed) {
+    throw new ApiError(httpStatus.BAD_REQUEST, "yt-dlp returned empty output.");
+  }
+  return JSON.parse(trimmed);
+};
+
+const toMediaInfo = (url: string, data: any): IMediaInfo => {
+  const platform = detectPlatform(url, data.extractor_key);
+  const base = {
+    url,
+    platform,
+    title: data.title || "Untitled",
+    thumbnail: pickThumbnail(data),
+    uploader: data.uploader || data.channel || "",
+    viewCount: data.view_count || 0,
+  };
+
+  if (data._type === "playlist") {
+    const entries = (data.entries || [])
+      .filter((entry: any) => entry && (entry.url || entry.webpage_url))
+      .slice(0, MAX_PLAYLIST_ENTRIES)
+      .map((entry: any, index: number) => ({
+        id: entry.id || String(index),
+        url: entry.webpage_url || entry.url,
+        title: entry.title || `Item ${index + 1}`,
+        duration: entry.duration || 0,
+        thumbnail: pickThumbnail(entry),
+      }));
+
+    return {
+      ...base,
+      kind: "playlist",
+      duration: entries.reduce((sum: number, e: any) => sum + e.duration, 0),
+      thumbnail: base.thumbnail || entries[0]?.thumbnail || "",
+      options: [],
+      formats: [],
+      bestFormatId: "best",
+      bestAudioFormatId: null,
+      entries,
+    };
+  }
+
+  const duration = data.duration || 0;
+  const allFormats: any[] = data.formats || (data.url ? [data] : []);
+  const options = buildQualityOptions(allFormats, duration);
+
+  // Legacy per-format list, kept for the /stream endpoint
+  const formats = allFormats
+    .filter((f) => f.vcodec && f.vcodec !== "none")
+    .map((f) => ({
+      formatId: f.format_id,
+      quality: f.format_note || (f.height ? `${f.height}p` : "unknown"),
+      ext: f.ext,
+      filesize: formatSize(f, duration) || null,
+      hasVideo: true,
+      hasAudio: !!f.acodec && f.acodec !== "none",
+      tbr: f.tbr || 0,
+    }));
+
+  return {
+    ...base,
+    kind: "video",
+    duration,
+    options,
+    formats,
+    bestFormatId: options[0]?.id || "best",
+    bestAudioFormatId: null,
+  };
+};
+
+const toFileInfo = (
+  url: string,
+  probe: Awaited<ReturnType<typeof probeDirect>>,
+): IMediaInfo => ({
+  url,
+  kind: "file",
+  platform: detectPlatform(url),
+  title: probe.filename,
+  thumbnail: "",
+  uploader: new URL(probe.finalUrl).hostname,
+  viewCount: 0,
+  duration: 0,
+  options: [
+    {
+      id: "file",
+      kind: "file",
+      label: "Original file",
+      badge: probe.resumable ? "Multi-connection" : "",
+      ext: path.extname(probe.filename).slice(1) || "bin",
+      height: null,
+      fps: null,
+      hdr: false,
+      filesize: probe.size,
+      note: probe.mimeType,
+    },
+  ],
+  formats: [],
+  bestFormatId: "file",
+  bestAudioFormatId: null,
+  file: {
+    filename: probe.filename,
+    size: probe.size,
+    mimeType: probe.mimeType,
+    resumable: probe.resumable,
+  },
+});
+
+const isKnownPlatform = (url: string) => detectPlatform(url) !== "Web";
+
+const analyze = async (url: string, allowSniff: boolean): Promise<IMediaInfo> => {
+  // Direct links (zip, exe, mp4 on a CDN...) skip yt-dlp and use the segmented downloader
+  if (!isKnownPlatform(url)) {
+    const probe = await probeDirect(url).catch(() => null);
+    if (probe && isDirectFileType(probe.mimeType)) return toFileInfo(url, probe);
+  }
+
+  try {
+    return toMediaInfo(url, await runInfo(url));
+  } catch (error: any) {
+    if (!allowSniff || isKnownPlatform(url)) throw toApiError(error);
+
+    // yt-dlp couldn't handle the page: try media links embedded in its HTML
+    for (const candidate of await sniffMediaUrls(url)) {
+      try {
+        const info = await analyze(candidate, false);
+        return { ...info, platform: detectPlatform(url) };
+      } catch {}
+    }
+    throw toApiError(error);
+  }
+};
+
+export const getVideoInfo = async (url: string): Promise<IMediaInfo> => {
+  const cached = getCached(url);
+  if (cached) {
+    console.log("[Cache HIT]", url);
+    return cached;
+  }
+
+  await assertPublicUrl(url);
+  const result = await analyze(url, true);
+  setCache(url, result);
+  return result;
 };
 
 const buildMergeFormat = (formatId: string, audioFormatId?: string) => {
@@ -190,137 +381,14 @@ const getMimeType = (filename: string) => {
   if (ext === ".mov") return "video/quicktime";
   return "video/mp4";
 };
-
-export const getVideoInfo = async (url: string): Promise<any> => {
-  const cached = getCached(url);
-  if (cached) {
-    console.log("[Cache HIT]", url);
-    return cached;
-  }
-
-  const binary = getBinaryPath();
-  if (!existsSync(binary)) {
-    throw new ApiError(
-      httpStatus.INTERNAL_SERVER_ERROR,
-      "yt-dlp binary not found.",
-    );
-  }
-
-  try {
-    const cookieArgs = await getCookieArgs();
-    const { stdout, stderr } = await execFilePromise(
-      binary,
-      [
-        "--dump-single-json",
-        "--no-playlist",
-        "--no-warnings",
-        "--no-check-certificates",
-        "--extractor-retries",
-        "0",
-        "--retries",
-        "1",
-        "--fragment-retries",
-        "1",
-        "--socket-timeout",
-        "8",
-        ...cookieArgs,
-        url,
-      ],
-      { timeout: 60000, maxBuffer: 20 * 1024 * 1024 },
-    );
-
-    if (stderr) console.warn("[yt-dlp stderr]", stderr.split("\n")[0]);
-
-    const trimmed = stdout.trim();
-    if (!trimmed) {
-      throw new ApiError(
-        httpStatus.BAD_REQUEST,
-        "yt-dlp returned empty output.",
-      );
-    }
-
-    const data = JSON.parse(trimmed);
-    const duration = data.duration || 0;
-    const allFormats: any[] = data.formats || [];
-
-    const videoOnlyFormats = allFormats.filter(
-      (f) =>
-        f.vcodec && f.vcodec !== "none" && (!f.acodec || f.acodec === "none"),
-    );
-    const audioOnlyFormats = allFormats.filter(
-      (f) =>
-        f.acodec && f.acodec !== "none" && (!f.vcodec || f.vcodec === "none"),
-    );
-    const muxedFormats = allFormats.filter(
-      (f) => f.vcodec && f.vcodec !== "none" && f.acodec && f.acodec !== "none",
-    );
-
-    const bestAudio = [...audioOnlyFormats].sort(
-      (a, b) => (b.tbr || 0) - (a.tbr || 0),
-    )[0];
-    const audioTbr = bestAudio?.tbr || 0;
-    const audioSize =
-      bestAudio?.filesize ||
-      bestAudio?.filesize_approx ||
-      estimateSize(audioTbr, duration);
-
-    const formats = [...muxedFormats, ...videoOnlyFormats]
-      .map((f) => {
-        const isMuxed = muxedFormats.includes(f);
-        const videoTbr = f.tbr || 0;
-        const videoSize =
-          f.filesize || f.filesize_approx || estimateSize(videoTbr, duration);
-
-        return {
-          formatId: f.format_id,
-          quality: f.format_note || (f.height ? `${f.height}p` : "unknown"),
-          ext: f.ext,
-          filesize: isMuxed ? videoSize : videoSize + audioSize || null,
-          hasVideo: true,
-          hasAudio: isMuxed ? true : !!bestAudio,
-          requiresMerge: !isMuxed,
-          tbr: isMuxed ? videoTbr : videoTbr + audioTbr,
-          audioFormatId: isMuxed ? null : bestAudio?.format_id || null,
-        };
-      })
-      .sort((a, b) => {
-        if (a.requiresMerge !== b.requiresMerge) return a.requiresMerge ? 1 : -1;
-        return b.tbr - a.tbr;
-      });
-
-    const bestMuxed = formats.find((format) => !format.requiresMerge);
-    const bestFormat = bestMuxed || formats[0];
-    const result = {
-      title: data.title || "Unknown",
-      thumbnail: data.thumbnail || "",
-      duration,
-      uploader: data.uploader || data.channel || "",
-      viewCount: data.view_count || 0,
-      bestFormatId: bestFormat?.formatId || "best",
-      bestAudioFormatId: bestFormat?.audioFormatId || null,
-      formats,
-    };
-
-    setCache(url, result);
-    return result;
-  } catch (error: any) {
-    throw toApiError(error);
-  }
-};
-
 export const createVideoDownload = async (
   url: string,
   formatId = "best",
   audioFormatId?: string,
   preferRedirect = true,
 ): Promise<VideoDownload> => {
-  const binary = getBinaryPath();
-  if (!existsSync(binary)) {
-    throw new ApiError(
-      httpStatus.INTERNAL_SERVER_ERROR,
-      "yt-dlp binary not found.",
-    );
-  }
+  const binary = assertBinary();
+  await assertPublicUrl(url);
 
   const cachedInfo = getCached(url);
   const filename = sanitizeFilename(
@@ -387,6 +455,7 @@ export const createVideoDownload = async (
       "15",
       "--concurrent-fragments",
       "4",
+      ...getFfmpegArgs(),
       "-f",
       formatArg,
       "--merge-output-format",

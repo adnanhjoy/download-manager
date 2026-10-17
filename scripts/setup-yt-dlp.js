@@ -10,6 +10,11 @@ const BIN_DIR = path.resolve(__dirname, "../bin");
 const BINARY_PATH = path.join(BIN_DIR, "yt-dlp");
 const YT_DLP_URL =
   "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux";
+const FFMPEG_PATH = path.join(BIN_DIR, "ffmpeg");
+const FFPROBE_PATH = path.join(BIN_DIR, "ffprobe");
+// Static ffmpeg build maintained for yt-dlp; needed to merge HD video + audio streams
+const FFMPEG_URL =
+  "https://github.com/yt-dlp/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz";
 
 async function setup() {
   console.log("=== yt-dlp Setup Starting ===");
@@ -45,7 +50,32 @@ async function setup() {
 
   applyPermissions();
   verifyBinary();
+  setupFfmpeg();
   console.log("=== yt-dlp Setup Complete ===");
+}
+
+function setupFfmpeg() {
+  if (existsSync(FFMPEG_PATH) && existsSync(FFPROBE_PATH)) {
+    console.log("ffmpeg already installed, skipping.");
+    return;
+  }
+
+  console.log("Downloading ffmpeg static build...");
+  const archivePath = path.join(BIN_DIR, "ffmpeg.tar.xz");
+  execSync(
+    `curl -L --retry 3 --retry-delay 2 "${FFMPEG_URL}" -o "${archivePath}"`,
+    { stdio: "inherit" },
+  );
+  execSync(
+    `tar -xJf "${archivePath}" -C "${BIN_DIR}" --strip-components=2 --wildcards "*/bin/ffmpeg" "*/bin/ffprobe"`,
+    { stdio: "inherit" },
+  );
+  unlinkSync(archivePath);
+  chmodSync(FFMPEG_PATH, 0o755);
+  chmodSync(FFPROBE_PATH, 0o755);
+
+  const version = execSync(`"${FFMPEG_PATH}" -version`).toString().split("\n")[0];
+  console.log("ffmpeg version:", version);
 }
 
 function applyPermissions() {
