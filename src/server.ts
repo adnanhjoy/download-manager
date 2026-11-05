@@ -1,42 +1,14 @@
-import mongoose from "mongoose";
 import app from "./app";
-import { logger } from "./utils/logger";
 import { config } from "./config";
-import { User } from "./app/modules/user/user.model";
-import bcrypt from "bcrypt";
+import { startEgressProxy } from "./app/modules/download/download.guard";
+import { logger } from "./utils/logger";
 
-const createSuperAdmin = async () => {
-  try {
-    const existing = await User.findOne({ role: "superadmin" });
-    if (existing) return;
-    const hashedPassword = await bcrypt.hash(config.superadmin_password!, 12);
-
-    await User.create({
-      name: "Super Admin",
-      email: config.superadmin_email,
-      password: hashedPassword,
-      role: "superadmin",
-    });
-
-    logger.info("Superadmin created successfully!");
-  } catch (error) {
-    logger.error(error);
-  }
+const start = async () => {
+  await startEgressProxy();
+  app.listen(config.port, () => logger.info(`Listening on port ${config.port}`));
 };
 
-const startServer = async () => {
-  try {
-    await mongoose.connect(config.database_url as string);
-    logger.info("Database is connected");
-    await createSuperAdmin();
-  } catch (error) {
-    logger.error("Database connection failed, continuing without DB");
-  }
-
-  app.listen(config.port, async () => {
-    logger.info(`Local: http://localhost:${config.port}`);
-    logger.info(`Docs:  http://localhost:${config.port}/api/docs`);
-  });
-};
-
-startServer();
+start().catch((error) => {
+  logger.error(error);
+  process.exit(1);
+});

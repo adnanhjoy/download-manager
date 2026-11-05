@@ -1,4 +1,3 @@
-import { execSync } from "child_process";
 import { lookup } from "dns/promises";
 import { existsSync } from "fs";
 import { writeFile } from "fs/promises";
@@ -7,20 +6,13 @@ import os from "os";
 import path from "path";
 import httpStatus from "http-status";
 import ApiError from "../../../errors/ApiError.js";
+import { isPublicAddress } from "./download.guard.js";
 
 let cookiesPathPromise: Promise<string | null> | null = null;
 
 export const getBinaryPath = (): string => {
   const binaryName = process.platform === "win32" ? "yt-dlp.exe" : "yt-dlp";
-  const binaryPath = path.resolve(process.cwd(), "bin", binaryName);
-
-  if (process.platform !== "win32" && existsSync(binaryPath)) {
-    try {
-      execSync(`chmod 755 "${binaryPath}"`, { stdio: "ignore" });
-    } catch {}
-  }
-
-  return binaryPath;
+  return path.resolve(process.cwd(), "bin", binaryName);
 };
 
 export const assertBinary = () => {
@@ -34,7 +26,6 @@ export const assertBinary = () => {
   return binary;
 };
 
-// Bundled ffmpeg (from setup script) takes priority over the system one
 export const getFfmpegArgs = () => {
   const binDir = path.resolve(process.cwd(), "bin");
   const ffmpegName = process.platform === "win32" ? "ffmpeg.exe" : "ffmpeg";
@@ -69,13 +60,12 @@ export const getCookieArgs = async () => {
   return cookiesPath ? ["--cookies", cookiesPath] : [];
 };
 
-const getRestrictionMessage = () =>
-  "This video is restricted by the provider. For YouTube/TikTok protected, age-restricted, private, region-blocked, or bot-check videos, configure YT_DLP_COOKIES_BASE64 on Render with a Netscape cookies.txt export from an account that can access the video.";
+const RESTRICTED_MESSAGE =
+  "This video is restricted by the provider or blocked from this server.";
 
 export const toApiError = (error: any) => {
   if (error instanceof ApiError) return error;
 
-  const errMsg = (error.stderr || error.message || "").split("\n")[0];
   const lowerMessage = (error.stderr || error.message || "").toLowerCase();
 
   if (error.killed || error.signal === "SIGTERM") {
@@ -112,7 +102,7 @@ export const toApiError = (error: any) => {
     lowerMessage.includes("forbidden") ||
     lowerMessage.includes("http error 403")
   ) {
-    return new ApiError(httpStatus.FORBIDDEN, getRestrictionMessage());
+    return new ApiError(httpStatus.FORBIDDEN, RESTRICTED_MESSAGE);
   }
   if (
     lowerMessage.includes("video unavailable") ||
@@ -124,17 +114,15 @@ export const toApiError = (error: any) => {
     );
   }
 
-  return new ApiError(
-    httpStatus.BAD_REQUEST,
-    `Failed to process video: ${errMsg || "Unknown error"}`,
-  );
+  return new ApiError(httpStatus.BAD_REQUEST, "Could not process this link.");
 };
 
 export const sanitizeFilename = (value: string, fallback = "video.mp4") => {
   const sanitized = value
-    .replace(/[<>:"/\\|?*\x00-\x1f]/g, "_")
+    .replace(/[<>:"/\\|?*\x00-\x1f\x7f]/g, "_")
     .replace(/\s+/g, " ")
     .trim()
+    .replace(/^\.+/, "")
     .slice(0, 200);
 
   return sanitized || fallback;
@@ -170,33 +158,6 @@ export const detectPlatform = (url: string, extractor?: string) => {
   return "Web";
 };
 
-const isPrivateAddress = (address: string) => {
-  if (net.isIPv4(address)) {
-    const [a, b] = address.split(".").map(Number);
-    return (
-      a === 0 ||
-      a === 10 ||
-      a === 127 ||
-      (a === 100 && b >= 64 && b <= 127) ||
-      (a === 169 && b === 254) ||
-      (a === 172 && b >= 16 && b <= 31) ||
-      (a === 192 && b === 168) ||
-      a >= 224
-    );
-  }
-
-  const lower = address.toLowerCase();
-  if (lower.startsWith("::ffff:")) return isPrivateAddress(lower.slice(7));
-  return (
-    lower === "::" ||
-    lower === "::1" ||
-    lower.startsWith("fc") ||
-    lower.startsWith("fd") ||
-    lower.startsWith("fe80")
-  );
-};
-
-// Blocks requests to localhost / internal networks (SSRF protection)
 export const assertPublicUrl = async (value: string) => {
   let parsed: URL;
   try {
@@ -219,7 +180,7 @@ export const assertPublicUrl = async (value: string) => {
         throw new ApiError(httpStatus.BAD_REQUEST, "Could not resolve host.");
       });
 
-  if (addresses.some(({ address }) => isPrivateAddress(address))) {
+  if (addresses.some(({ address }) => !isPublicAddress(address))) {
     throw new ApiError(
       httpStatus.BAD_REQUEST,
       "Private or local network URLs are not allowed.",

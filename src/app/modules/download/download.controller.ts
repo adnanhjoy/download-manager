@@ -1,38 +1,17 @@
 import { Request, Response } from "express";
-import { createReadStream } from "fs";
 import { catchAsync } from "../../../utils/catchAsync.js";
 import { sendResponse } from "../../../utils/sendResponse.js";
 import httpStatus from "http-status";
-import { createVideoDownload, getVideoInfo } from "./download.service.js";
+import { getVideoInfo } from "./download.service.js";
 import { downloadEngine } from "./download.engine.js";
 import { IDownloadJob } from "./download.interface.js";
-
-const toAsciiFilename = (filename: string) =>
-  filename.replace(/[^\x20-\x7e]/g, "_").replace(/["\\]/g, "_");
-
-const setDownloadHeaders = (
-  res: Response,
-  filename: string,
-  mimeType: string,
-  size?: number,
-) => {
-  const asciiFilename = toAsciiFilename(filename);
-
-  res.setHeader(
-    "Content-Disposition",
-    `attachment; filename="${asciiFilename}"; filename*=UTF-8''${encodeURIComponent(filename)}`,
-  );
-  res.setHeader("Content-Type", mimeType);
-  res.setHeader("X-Content-Type-Options", "nosniff");
-  res.setHeader("Cache-Control", "no-store");
-  if (size !== undefined) res.setHeader("Content-Length", String(size));
-};
+import { isUuid } from "../../middleware/uuidParam";
 
 const getVideoInfoController = catchAsync(
   async (req: Request, res: Response) => {
     const { url } = req.query;
 
-    if (!url || typeof url !== "string") {
+    if (!url || typeof url !== "string" || url.length > 4000) {
       return sendResponse(res, {
         success: false,
         statusCode: httpStatus.BAD_REQUEST,
@@ -52,61 +31,6 @@ const getVideoInfoController = catchAsync(
   },
 );
 
-const downloadVideoController = catchAsync(
-  async (req: Request, res: Response) => {
-    const { url, formatId, audioFormatId, proxy } = req.query;
-
-    if (!url || typeof url !== "string") {
-      return sendResponse(res, {
-        success: false,
-        statusCode: httpStatus.BAD_REQUEST,
-        message: "URL is required",
-        data: null,
-      });
-    }
-
-    const fmtId = typeof formatId === "string" ? formatId : "best";
-    const audioFmtId =
-      typeof audioFormatId === "string" ? audioFormatId : undefined;
-    const preferRedirect = proxy !== "true";
-
-    const download = await createVideoDownload(
-      url,
-      fmtId,
-      audioFmtId,
-      preferRedirect,
-    );
-
-    if (download.type === "redirect") {
-      res.redirect(302, download.url);
-      return;
-    }
-
-    setDownloadHeaders(res, download.filename, download.mimeType, download.size);
-    const fileStream = createReadStream(download.filePath);
-
-    fileStream.pipe(res);
-    fileStream.on("error", (err) => {
-      console.error("[File stream error]:", err.message);
-      if (!res.headersSent) {
-        res.status(500).json({
-          success: false,
-          message: "Download failed. Please try again.",
-        });
-      } else {
-        res.destroy();
-      }
-    });
-
-    res.on("close", () => {
-      fileStream.destroy();
-      download.cleanup().catch((err) => {
-        console.error("[Temp cleanup error]:", err.message);
-      });
-    });
-  },
-);
-
 const healthCheck = catchAsync(async (_req: Request, res: Response) => {
   sendResponse(res, {
     success: true,
@@ -119,8 +43,8 @@ const healthCheck = catchAsync(async (_req: Request, res: Response) => {
 const parseIds = (value: unknown) =>
   (typeof value === "string" ? value.split(",") : [])
     .map((id) => id.trim())
-    .filter(Boolean)
-    .slice(0, 200);
+    .filter(isUuid)
+    .slice(0, 100);
 
 const createJobs = catchAsync(async (req: Request, res: Response) => {
   const jobs: IDownloadJob[] = [];
@@ -145,9 +69,22 @@ const listJobs = catchAsync(async (req: Request, res: Response) => {
   });
 });
 
-// Server-Sent Events: pushes live progress for the jobs this client owns
+const MAX_STREAMS_PER_IP = 4;
+const openStreams = new Map<string, number>();
+
 const jobEvents = (req: Request, res: Response) => {
   const ids = new Set(parseIds(req.query.ids));
+  const ip = req.ip || "unknown";
+  const open = openStreams.get(ip) || 0;
+  if (open >= MAX_STREAMS_PER_IP) {
+    res.status(httpStatus.TOO_MANY_REQUESTS).json({
+      success: false,
+      statusCode: httpStatus.TOO_MANY_REQUESTS,
+      message: "Too many open connections.",
+    });
+    return;
+  }
+  openStreams.set(ip, open + 1);
 
   res.writeHead(200, {
     "Content-Type": "text/event-stream",
@@ -173,6 +110,9 @@ const jobEvents = (req: Request, res: Response) => {
   downloadEngine.on("update", onUpdate);
   downloadEngine.on("removed", onRemoved);
   req.on("close", () => {
+    const remaining = (openStreams.get(ip) || 1) - 1;
+    if (remaining > 0) openStreams.set(ip, remaining);
+    else openStreams.delete(ip);
     clearInterval(heartbeat);
     downloadEngine.off("update", onUpdate);
     downloadEngine.off("removed", onRemoved);
@@ -200,7 +140,6 @@ const removeJob = catchAsync(async (req: Request, res: Response) => {
   });
 });
 
-// res.download supports Range requests, so browsers can resume the save too
 const downloadJobFile = catchAsync(async (req: Request, res: Response) => {
   const { filePath, filename } = await downloadEngine.getFile(
     String(req.params.id),
@@ -218,7 +157,6 @@ const downloadJobFile = catchAsync(async (req: Request, res: Response) => {
 
 export const downloadController = {
   getVideoInfo: getVideoInfoController,
-  downloadVideo: downloadVideoController,
   healthCheck,
   createJobs,
   listJobs,

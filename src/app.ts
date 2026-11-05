@@ -1,58 +1,47 @@
-import express, { NextFunction, Request, Response } from 'express';
-import cors from 'cors';
-import { routes } from './app/routes';
-import httpStatus from 'http-status'
-import globalErrorHandler from './app/middleware/globalErrorhandle';
-import swaggerUI from "swagger-ui-express";
-import swaggerSpec, { swaggerUIOptions } from './docs/swagger';
+import cors from "cors";
+import express, { NextFunction, Request, Response } from "express";
+import rateLimit from "express-rate-limit";
+import helmet from "helmet";
+import httpStatus from "http-status";
+import { config } from "./config";
+import globalErrorHandler from "./app/middleware/globalErrorhandle";
+import { routes } from "./app/routes";
 
-
-
-// middleware 
 const app = express();
-app.set("trust proxy", 1);
-app.use(express.json());
-app.use(cors());
+
+app.set("trust proxy", config.trustProxy);
+app.disable("x-powered-by");
+app.use(helmet({ crossOriginResourcePolicy: { policy: "cross-origin" } }));
+// Native apps send no Origin header, so they are unaffected by this allowlist.
 app.use(
-  "/api/docs",
-  swaggerUI.serve,
-  swaggerUI.setup(swaggerSpec, swaggerUIOptions)
+  cors({
+    origin: config.corsOrigins.length ? config.corsOrigins : false,
+    exposedHeaders: ["Content-Disposition"],
+  }),
 );
-app.use('/api/v1', routes);
+app.use(
+  rateLimit({
+    windowMs: 60 * 1000,
+    max: 600,
+    standardHeaders: "draft-7",
+    legacyHeaders: false,
+    message: { success: false, statusCode: 429, message: "Too many requests, slow down." },
+  }),
+);
+app.use(express.json({ limit: "256kb" }));
 
-
-app.get('/', async (req: Request, res: Response) => {
-    try {
-        res.status(200).json({
-            statusCode: httpStatus.OK,
-            success: true,
-            message: 'Server Running',
-        })
-    } catch (error: any) {
-        console.error('error', error);
-        res.status(500).json({
-            statusCode: httpStatus.INTERNAL_SERVER_ERROR,
-            success: false,
-            message: error.message,
-        })
-    }
-})
-
-
-// global error handler
-app.use((err: Error, req: Request, res: Response, next: express.NextFunction) => {
-    globalErrorHandler(err, req, res, next);
+app.get("/", (_req: Request, res: Response) => {
+  res.status(httpStatus.OK).json({ success: true, statusCode: httpStatus.OK, message: "Server running" });
 });
 
+app.use("/api/v1", routes);
 
-// handle not found route 
-app.use((req: Request, res: Response, next: NextFunction) => {
-    res.status(httpStatus.NOT_FOUND).json({
-        statusCode: httpStatus.NOT_FOUND,
-        success: false,
-        path: req.originalUrl,
-        message: 'Route not found',
-    });
+app.use((req: Request, res: Response) => {
+  res.status(httpStatus.NOT_FOUND).json({ success: false, statusCode: httpStatus.NOT_FOUND, message: "Route not found" });
 });
 
-export default app
+app.use((err: Error, req: Request, res: Response, next: NextFunction) => {
+  globalErrorHandler(err, req, res, next);
+});
+
+export default app;

@@ -6,7 +6,11 @@ const jobItem = z.object({
     .string()
     .regex(/^(v:\d{2,4}|best|a:(mp3|m4a)|file)$/, "Invalid quality option"),
   title: z.string().max(300).optional(),
-  thumbnail: z.string().max(2000).optional(),
+  thumbnail: z
+    .string()
+    .max(2000)
+    .regex(/^(https?:\/\/|$)/i, "Invalid thumbnail URL")
+    .optional(),
   subtitles: z.boolean().optional(),
 });
 

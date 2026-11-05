@@ -1,101 +1,51 @@
-import { execSync } from "child_process";
-import { existsSync, mkdirSync, chmodSync, statSync, unlinkSync } from "fs";
+import { execFileSync } from "child_process";
+import { createHash } from "crypto";
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, unlinkSync } from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
+const BIN_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../bin");
+const YT_DLP_VERSION = "2026.10.26";
+const YT_DLP_SHA256 = "767ba9dce7052aa196f8b12652f433d76de128ba168966fa84b6394d5e6c6795";
+const YT_DLP_URL = `https://github.com/yt-dlp/yt-dlp/releases/download/${YT_DLP_VERSION}/yt-dlp_linux`;
+const FFMPEG_RELEASE = "https://github.com/yt-dlp/FFmpeg-Builds/releases/download/latest";
+const FFMPEG_ARCHIVE = "ffmpeg-master-latest-linux64-gpl.tar.xz";
 
-const BIN_DIR = path.resolve(__dirname, "../bin");
-const BINARY_PATH = path.join(BIN_DIR, "yt-dlp");
-const YT_DLP_URL =
-  "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux";
-const FFMPEG_PATH = path.join(BIN_DIR, "ffmpeg");
-const FFPROBE_PATH = path.join(BIN_DIR, "ffprobe");
-// Static ffmpeg build maintained for yt-dlp; needed to merge HD video + audio streams
-const FFMPEG_URL =
-  "https://github.com/yt-dlp/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz";
+const download = (url, file) =>
+  execFileSync("curl", ["-fsSL", "--proto", "=https", "--retry", "3", url, "-o", file], { stdio: "inherit" });
+const sha256 = (file) => createHash("sha256").update(readFileSync(file)).digest("hex");
 
-async function setup() {
-  console.log("=== yt-dlp Setup Starting ===");
-  console.log("BIN_DIR:", BIN_DIR);
-  console.log("BINARY_PATH:", BINARY_PATH);
-
-  // bin directory বানাও
-  if (!existsSync(BIN_DIR)) {
-    mkdirSync(BIN_DIR, { recursive: true });
-    console.log("Created bin directory.");
+const verify = (file, expected) => {
+  const actual = sha256(file);
+  if (actual !== expected) {
+    rmSync(file, { force: true });
+    throw new Error(`Checksum mismatch for ${path.basename(file)}: ${actual}`);
   }
+};
 
-  if (existsSync(BINARY_PATH)) {
-    const size = statSync(BINARY_PATH).size;
-    console.log("Existing binary size:", size, "bytes");
-    console.log("Removing existing binary to install latest yt-dlp...");
-    unlinkSync(BINARY_PATH);
-  }
+mkdirSync(BIN_DIR, { recursive: true });
 
-  console.log("Downloading yt-dlp via curl...");
-  execSync(
-    `curl -L --retry 3 --retry-delay 2 "${YT_DLP_URL}" -o "${BINARY_PATH}"`,
-    { stdio: "inherit" },
-  );
+const ytDlp = path.join(BIN_DIR, "yt-dlp");
+rmSync(ytDlp, { force: true });
+download(YT_DLP_URL, ytDlp);
+verify(ytDlp, YT_DLP_SHA256);
+chmodSync(ytDlp, 0o755);
+console.log("yt-dlp", execFileSync(ytDlp, ["--version"]).toString().trim());
 
-  const size = statSync(BINARY_PATH).size;
-  console.log("Downloaded binary size:", size, "bytes");
-
-  if (size < 1000000) {
-    console.error("Downloaded binary is too small — download may have failed.");
-    process.exit(1);
-  }
-
-  applyPermissions();
-  verifyBinary();
-  setupFfmpeg();
-  console.log("=== yt-dlp Setup Complete ===");
+const ffmpeg = path.join(BIN_DIR, "ffmpeg");
+const ffprobe = path.join(BIN_DIR, "ffprobe");
+if (!existsSync(ffmpeg) || !existsSync(ffprobe)) {
+  const archive = path.join(BIN_DIR, FFMPEG_ARCHIVE);
+  const sums = path.join(BIN_DIR, "checksums.sha256");
+  download(`${FFMPEG_RELEASE}/checksums.sha256`, sums);
+  const line = readFileSync(sums, "utf8").split("\n").find((entry) => entry.trim().endsWith(FFMPEG_ARCHIVE));
+  unlinkSync(sums);
+  if (!line) throw new Error("ffmpeg checksum not published");
+  download(`${FFMPEG_RELEASE}/${FFMPEG_ARCHIVE}`, archive);
+  verify(archive, line.trim().split(/\s+/)[0]);
+  execFileSync("tar", ["-xJf", archive, "-C", BIN_DIR, "--strip-components=2", "--wildcards", "*/bin/ffmpeg", "*/bin/ffprobe"], { stdio: "inherit" });
+  unlinkSync(archive);
+  chmodSync(ffmpeg, 0o755);
+  chmodSync(ffprobe, 0o755);
 }
-
-function setupFfmpeg() {
-  if (existsSync(FFMPEG_PATH) && existsSync(FFPROBE_PATH)) {
-    console.log("ffmpeg already installed, skipping.");
-    return;
-  }
-
-  console.log("Downloading ffmpeg static build...");
-  const archivePath = path.join(BIN_DIR, "ffmpeg.tar.xz");
-  execSync(
-    `curl -L --retry 3 --retry-delay 2 "${FFMPEG_URL}" -o "${archivePath}"`,
-    { stdio: "inherit" },
-  );
-  execSync(
-    `tar -xJf "${archivePath}" -C "${BIN_DIR}" --strip-components=2 --wildcards "*/bin/ffmpeg" "*/bin/ffprobe"`,
-    { stdio: "inherit" },
-  );
-  unlinkSync(archivePath);
-  chmodSync(FFMPEG_PATH, 0o755);
-  chmodSync(FFPROBE_PATH, 0o755);
-
-  const version = execSync(`"${FFMPEG_PATH}" -version`).toString().split("\n")[0];
-  console.log("ffmpeg version:", version);
-}
-
-function applyPermissions() {
-  chmodSync(BINARY_PATH, 0o755);
-  execSync(`chmod 755 "${BINARY_PATH}"`);
-  const result = execSync(`ls -la "${BINARY_PATH}"`).toString().trim();
-  console.log("Permissions:", result);
-}
-
-function verifyBinary() {
-  try {
-    const version = execSync(`"${BINARY_PATH}" --version`).toString().trim();
-    console.log("yt-dlp version:", version);
-  } catch (e) {
-    console.error("yt-dlp verification failed:", e.message);
-    process.exit(1);
-  }
-}
-
-setup().catch((err) => {
-  console.error("Setup failed:", err);
-  process.exit(1);
-});
+console.log(execFileSync(ffmpeg, ["-version"]).toString().split("\n")[0]);

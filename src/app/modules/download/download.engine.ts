@@ -5,7 +5,10 @@ import { existsSync, mkdirSync, rmSync } from "fs";
 import { rm, stat } from "fs/promises";
 import path from "path";
 import httpStatus from "http-status";
+import { config } from "../../../config/index.js";
 import ApiError from "../../../errors/ApiError.js";
+import { logger } from "../../../utils/logger.js";
+import { getEgressProxyArgs } from "./download.guard.js";
 import {
   DirectProbe,
   DirectState,
@@ -28,12 +31,11 @@ import {
   toApiError,
 } from "./download.utils.js";
 
-const DOWNLOAD_DIR =
-  process.env.DOWNLOAD_DIR || path.resolve(process.cwd(), "downloads");
-const MAX_CONCURRENT = Number(process.env.MAX_CONCURRENT_DOWNLOADS) || 3;
-const DIRECT_CONNECTIONS = Number(process.env.DIRECT_CONNECTIONS) || 8;
-const MAX_FILE_SIZE_MB = Number(process.env.MAX_FILE_SIZE_MB) || 4096;
-const FILE_TTL = (Number(process.env.FILE_TTL_MINUTES) || 60) * 60 * 1000;
+const DOWNLOAD_DIR = path.resolve(process.cwd(), config.downloadDir);
+const MAX_CONCURRENT = config.download.maxConcurrent;
+const DIRECT_CONNECTIONS = config.download.directConnections;
+const MAX_FILE_SIZE_MB = config.download.maxFileSizeMb;
+const FILE_TTL = config.download.fileTtlMinutes * 60 * 1000;
 const MAX_JOBS = 1000;
 const EMIT_INTERVAL = 300;
 
@@ -70,7 +72,6 @@ const toNumber = (value: string | undefined) => {
   return value && value !== "NA" && Number.isFinite(parsed) ? parsed : null;
 };
 
-// yt-dlp format selection for each quality option shown in the UI
 const buildMediaArgs = (optionId: string, subtitles: boolean) => {
   const sort = ["-S", "res,fps,vcodec:h264,acodec:m4a"];
   const merge = ["--merge-output-format", "mp4/mkv"];
@@ -354,17 +355,14 @@ class DownloadEngine extends EventEmitter {
           expiresAt: Date.now() + FILE_TTL,
         });
       } else {
-        console.error("[download job failed]", internal.job.id, error.message);
+        logger.error(`download job ${internal.job.id} failed: ${error.message}`);
         this.set(internal, {
           status: "failed",
           stage: "Failed",
           speed: 0,
           eta: null,
           connections: 0,
-          error:
-            internal.job.kind === "file" && !(error instanceof ApiError)
-              ? `Download failed: ${error.message}`
-              : toApiError(error).message,
+          error: toApiError(error).message,
           expiresAt: Date.now() + FILE_TTL,
         });
       }
@@ -385,7 +383,9 @@ class DownloadEngine extends EventEmitter {
       "--newline",
       "--progress",
       "--no-warnings",
-      "--no-check-certificates",
+      "--ignore-config",
+      "--no-cache-dir",
+      ...getEgressProxyArgs(),
       "--continue",
       "--retries",
       "10",
@@ -395,9 +395,8 @@ class DownloadEngine extends EventEmitter {
       "3",
       "--socket-timeout",
       "20",
-      // Parallel fragment downloads (HLS/DASH) + chunked HTTP to dodge throttling
       "--concurrent-fragments",
-      "8",
+      "4",
       "--http-chunk-size",
       "10M",
       "--max-filesize",
@@ -502,7 +501,6 @@ class DownloadEngine extends EventEmitter {
       total: toNumber(total) ?? toNumber(estimate),
     });
 
-    // Combined progress across the video + audio streams
     const expected = internal.expected.length
       ? internal.expected
       : [...internal.streams.keys()].map((id) => ({ id, size: null }));
@@ -539,7 +537,7 @@ class DownloadEngine extends EventEmitter {
         totalKnown && speedValue > 0
           ? Math.round((totalBytes - downloadedBytes) / speedValue)
           : toNumber(eta),
-      connections: 8,
+      connections: 4,
       updatedAt: Date.now(),
     });
     this.emitUpdate(internal);
@@ -592,7 +590,6 @@ class DownloadEngine extends EventEmitter {
       this.emitUpdate(internal, force);
     };
 
-    // Speed is a smoothed average sampled once per second
     const ticker = setInterval(() => {
       const now = Date.now();
       const instant = ((state.downloadedBytes - lastBytes) * 1000) / (now - lastTime);
@@ -609,6 +606,7 @@ class DownloadEngine extends EventEmitter {
         size: probe.size,
         resumable: probe.resumable,
         connections,
+        maxBytes: MAX_FILE_SIZE_MB * 1024 * 1024,
         state,
         signal: abort.signal,
         onProgress: () => report(),

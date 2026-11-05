@@ -1,10 +1,13 @@
 import express from "express";
 import { downloadController } from "./download.controller.js";
 import rateLimit from "express-rate-limit";
+import { uuidParam } from "../../middleware/uuidParam";
 import validateRequest from "../../middleware/validateRequest";
 import { downloadValidation } from "./download.validation.js";
 
 const router = express.Router();
+
+router.param("id", uuidParam);
 
 const infoLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
@@ -16,21 +19,7 @@ const infoLimiter = rateLimit({
   },
 });
 
-const downloadLimiter = rateLimit({
-  windowMs: 60 * 60 * 1000, // 1 ঘণ্টা
-  max: 10, // download limit বেশি tight রাখা ভালো
-  message: {
-    success: false,
-    statusCode: 429,
-    message: "Download limit exceeded, try again later.",
-  },
-});
-
-// GET /api/download/info?url=...
 router.get("/info", infoLimiter, downloadController.getVideoInfo);
-
-// GET /api/download/stream?url=...&formatId=...
-router.get("/stream", downloadLimiter, downloadController.downloadVideo);
 
 router.get("/health", downloadController.healthCheck);
 
@@ -44,7 +33,6 @@ const jobLimiter = rateLimit({
   },
 });
 
-// Download queue (IDM-style jobs)
 router.post(
   "/jobs",
   jobLimiter,

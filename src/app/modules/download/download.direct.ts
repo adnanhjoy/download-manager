@@ -1,7 +1,9 @@
 import { open } from "fs/promises";
 import path from "path";
 import httpStatus from "http-status";
+import { Agent, fetch as undiciFetch } from "undici";
 import ApiError from "../../../errors/ApiError.js";
+import { guardedLookup } from "./download.guard.js";
 import { assertPublicUrl, sanitizeFilename } from "./download.utils.js";
 
 const USER_AGENT =
@@ -9,8 +11,10 @@ const USER_AGENT =
 const MAX_REDIRECTS = 5;
 const MIN_SEGMENT_SIZE = 1024 * 1024;
 const MAX_SEGMENT_RETRIES = 6;
-// A connection that sends nothing for this long is dropped and retried
 const STALL_TIMEOUT = 20000;
+const MAX_SNIFF_BYTES = 5 * 1024 * 1024;
+
+const guardedAgent = new Agent({ connect: { lookup: guardedLookup } });
 
 export interface DirectProbe {
   finalUrl: string;
@@ -41,11 +45,12 @@ export const safeFetch = async (
 
   for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
     await assertPublicUrl(current);
-    const response = await fetch(current, {
-      ...init,
+    const response = (await undiciFetch(current, {
+      ...(init as object),
+      dispatcher: guardedAgent,
       redirect: "manual",
       headers: { "User-Agent": USER_AGENT, ...(init.headers || {}) },
-    });
+    } as any)) as unknown as Response;
 
     const location = response.headers.get("location");
     if (response.status >= 300 && response.status < 400 && location) {
@@ -94,7 +99,6 @@ const MEDIA_PAGE_TYPES = [
 export const isDirectFileType = (mimeType: string) =>
   !!mimeType && !MEDIA_PAGE_TYPES.some((type) => mimeType.includes(type));
 
-// Asks for the first byte: tells us size, range support and file type in one request
 export const probeDirect = async (url: string): Promise<DirectProbe> => {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 10000);
@@ -161,7 +165,6 @@ export const createSegments = (size: number | null, connections: number) => {
 const remaining = (segment: Segment) =>
   segment.end - segment.start + 1 - segment.downloaded;
 
-// IDM-style dynamic splitting: an idle connection takes half of the biggest remaining segment
 const stealWork = (state: DirectState): Segment | null => {
   const candidates = state.segments.filter(
     (segment) => segment.active && remaining(segment) > MIN_SEGMENT_SIZE * 2,
@@ -198,12 +201,12 @@ export const downloadDirect = async (options: {
   size: number | null;
   resumable: boolean;
   connections: number;
+  maxBytes: number;
   state: DirectState;
   signal: AbortSignal;
   onProgress: () => void;
 }) => {
-  const { url, filePath, size, resumable, connections, state, signal } =
-    options;
+  const { url, filePath, size, resumable, connections, state, signal } = options;
 
   if (!resumable || !size) {
     await downloadSingle(options);
@@ -305,15 +308,15 @@ export const downloadDirect = async (options: {
   }
 };
 
-// Fallback for servers without Range support: one connection, restarts from zero
 const downloadSingle = async (options: {
   url: string;
   filePath: string;
+  maxBytes: number;
   state: DirectState;
   signal: AbortSignal;
   onProgress: () => void;
 }) => {
-  const { url, filePath, state, signal } = options;
+  const { url, filePath, state, signal, maxBytes } = options;
   state.downloadedBytes = 0;
 
   const controller = new AbortController();
@@ -331,6 +334,9 @@ const downloadSingle = async (options: {
     for await (const chunk of response.body as unknown as AsyncIterable<Uint8Array>) {
       clearTimeout(stallTimer);
       stallTimer = setTimeout(abort, STALL_TIMEOUT);
+      if (state.downloadedBytes + chunk.length > maxBytes) {
+        throw new ApiError(httpStatus.BAD_REQUEST, "File is larger than the server's maximum allowed size.");
+      }
       await handle.write(chunk);
       state.downloadedBytes += chunk.length;
       options.onProgress();
@@ -344,7 +350,6 @@ const downloadSingle = async (options: {
   }
 };
 
-// Last resort for pages yt-dlp doesn't know: look for embedded media links in the HTML
 export const sniffMediaUrls = async (pageUrl: string): Promise<string[]> => {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 12000);
@@ -354,7 +359,14 @@ export const sniffMediaUrls = async (pageUrl: string): Promise<string[]> => {
     const contentType = response.headers.get("content-type") || "";
     if (!response.ok || !contentType.includes("html")) return [];
 
-    const html = (await response.text()).slice(0, 5 * 1024 * 1024);
+    let html = "";
+    for await (const chunk of response.body as unknown as AsyncIterable<Uint8Array>) {
+      html += Buffer.from(chunk).toString("utf8");
+      if (html.length >= MAX_SNIFF_BYTES) {
+        controller.abort();
+        break;
+      }
+    }
     const base = getFinalUrl(response);
     const found = new Set<string>();
     const add = (raw: string) => {

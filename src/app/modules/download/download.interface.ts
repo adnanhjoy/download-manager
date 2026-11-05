@@ -29,17 +29,7 @@ export interface IMediaInfo {
   uploader: string;
   viewCount: number;
   options: IQualityOption[];
-  formats: {
-    formatId: string;
-    quality: string;
-    ext: string;
-    filesize: number | null;
-    hasVideo: boolean;
-    hasAudio: boolean;
-    tbr: number;
-  }[];
   bestFormatId: string;
-  bestAudioFormatId: string | null;
   entries?: IPlaylistEntry[];
   file?: {
     filename: string;

@@ -1,9 +1,67 @@
 services:
   - type: web
-    name: download-manager
-    env: node
-    buildCommand: npm install && npm run build && node scripts/setup-yt-dlp.js
-    startCommand: npm start
+    name: vidora-api
+    runtime: node
+    plan: free
+    region: singapore
+    branch: release/editor-v2
+    buildCommand: npm ci --include=dev && npm run build && node scripts/setup-yt-dlp.js
+    startCommand: node dist/server.js
+    healthCheckPath: /api/v1/download/health
     envVars:
+      - key: NODE_VERSION
+        value: "24"
       - key: NODE_ENV
         value: production
+      - key: CORS_ORIGINS
+        sync: false
+      - key: MAX_CONCURRENT_DOWNLOADS
+        value: "1"
+      - key: DIRECT_CONNECTIONS
+        value: "4"
+      - key: MAX_FILE_SIZE_MB
+        value: "500"
+      - key: MAX_UPLOAD_MB
+        value: "100"
+      - key: MAX_EDITOR_DISK_MB
+        value: "1024"
+      - key: MAX_CONCURRENT_RENDERS
+        value: "1"
+      - key: MAX_RENDER_HEIGHT
+        value: "480"
+      - key: MAX_OUTPUT_SECONDS
+        value: "60"
+      - key: MAX_CLIPS
+        value: "6"
+      - key: RENDER_TIMEOUT_MINUTES
+        value: "15"
+
+  - type: web
+    name: vidora-web
+    runtime: static
+    repo: https://github.com/adnanhjoy/download-manager-front
+    branch: release/editor-v2
+    buildCommand: npm ci && npm run build
+    staticPublishPath: ./out
+    envVars:
+      - key: NODE_VERSION
+        value: "24"
+      - key: NEXT_PUBLIC_BASE_URL
+        value: https://vidora-api.onrender.com/api/v1
+    routes:
+      - type: rewrite
+        source: /editor
+        destination: /editor.html
+    headers:
+      - path: /*
+        name: Content-Security-Policy
+        value: "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self'; media-src 'self' blob: https://vidora-api.onrender.com; connect-src 'self' https://vidora-api.onrender.com; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
+      - path: /*
+        name: X-Content-Type-Options
+        value: nosniff
+      - path: /*
+        name: Referrer-Policy
+        value: no-referrer
+      - path: /*
+        name: Strict-Transport-Security
+        value: max-age=31536000; includeSubDomains

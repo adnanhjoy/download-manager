@@ -1,10 +1,9 @@
 {
   "compilerOptions": {
-    "target": "es2016",
+    "target": "es2022",
     "module": "commonjs",
     "rootDir": "src",
     "moduleResolution": "node",
-    "typeRoots": ["./src/types", "./node_modules/@types"],
     "outDir": "dist",
     "esModuleInterop": true,
     "forceConsistentCasingInFileNames": true,
@@ -12,7 +11,7 @@
     "skipLibCheck": true,
     "ignoreDeprecations": "6.0"
   },
-  "ts-node": {
-    "esm": true
-  }
+  "include": [
+    "src"
+  ]
 }
