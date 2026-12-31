@@ -15,7 +15,11 @@ import { Response } from "express";
 const REFRESH_TOKEN_TTL = 7 * 24 * 60 * 60 * 1000;
 
 // Create user account with tokens
-const createUserAccountService = async (payload: IUser, res: Response) => {
+const createUserAccountService = async (
+  payload: IUser,
+  res: Response,
+  secretKey?: string,
+) => {
   const { email, role, password } = payload;
 
   const existingUser = await User.findOne({ email });
@@ -23,11 +27,18 @@ const createUserAccountService = async (payload: IUser, res: Response) => {
     throw new ApiError(400, "User already exists with this email");
   }
 
+  // This endpoint is public: it may only bootstrap the first superadmin, and
+  // only with the server-side key. Admins are promoted through PATCH /:id.
   if (role === "superadmin") {
     const superAdminExist = await User.findOne({ role: "superadmin" });
     if (superAdminExist) {
       throw new ApiError(403, "Only one superadmin is allowed");
     }
+    if (!process.env.SUPER_SECRET || secretKey !== process.env.SUPER_SECRET) {
+      throw new ApiError(403, "Invalid or missing key for superadmin creation");
+    }
+  } else if (role && role !== "user") {
+    throw new ApiError(403, "Only an admin can assign this role");
   }
 
   // Hash password
