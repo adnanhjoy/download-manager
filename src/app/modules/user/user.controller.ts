@@ -7,7 +7,12 @@ import httpStatus from "http-status";
 // Create user account
 const createUserAccount = catchAsync(async (req: Request, res: Response) => {
   const payload = req.body;
-  const result = await userService.createUserAccountService(payload, res);
+  const secretKey = req.get("secretkey");
+  const result = await userService.createUserAccountService(
+    payload,
+    res,
+    secretKey,
+  );
 
   sendResponse(res, {
     success: true,
